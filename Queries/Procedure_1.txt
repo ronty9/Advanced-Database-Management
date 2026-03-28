@@ -1,0 +1,124 @@
+SET LINESIZE 200
+/
+
+CREATE OR REPLACE PROCEDURE prc_insert_schedule (
+    p_scheduleid    IN Schedule.ScheduleId%TYPE,
+    p_busplatform   IN Schedule.BusPlatform%TYPE,
+    p_route         IN Schedule.Route%TYPE,
+    p_departuretime IN Schedule.DepartureTime%TYPE,
+    p_routecost     IN Schedule.RouteCost%TYPE,
+    p_driverid      IN Schedule.DriverId%TYPE,
+    p_busid         IN Schedule.BusId%TYPE
+) IS
+
+    e_invalid_input    EXCEPTION;  -- maps application validation errors (-20070..-20076)
+    e_dup_key          EXCEPTION;  -- maps ORA-00001 duplicate key
+    e_missing_parent   EXCEPTION;  -- maps ORA-02291 parent key not found
+
+    PRAGMA EXCEPTION_INIT(e_dup_key,        -1);    -- ORA-00001
+    PRAGMA EXCEPTION_INIT(e_missing_parent, -2291); -- ORA-02291
+    -- map all validation RAISE_APPLICATION_ERROR codes to e_invalid_input
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20070);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20071);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20072);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20073);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20074);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20075);
+    PRAGMA EXCEPTION_INIT(e_invalid_input, -20076);
+
+    v_scheduleid    VARCHAR2(100) := UPPER(TRIM(NVL(p_scheduleid,'')));
+    v_busplatform   VARCHAR2(100) := TRIM(NVL(p_busplatform,''));
+    v_route         VARCHAR2(100) := TRIM(NVL(p_route,''));
+    v_dep_raw       VARCHAR2(200) := NVL(p_departuretime,'');
+    v_dep_digits    VARCHAR2(20);
+    v_departuretime VARCHAR2(5);
+    v_routecost     NUMBER        := p_routecost;
+    v_driverid      VARCHAR2(100) := UPPER(TRIM(NVL(p_driverid,'')));
+    v_busid         VARCHAR2(100) := UPPER(TRIM(NVL(p_busid,'')));
+    stars CONSTANT VARCHAR2(120) := RPAD('*',72,'*');
+BEGIN
+    -- Normalize departure time: keep digits then format HH:MI if possible
+    v_dep_digits := REGEXP_REPLACE(v_dep_raw, '[^0-9]', '');
+    IF LENGTH(v_dep_digits) = 4 THEN
+        v_departuretime := SUBSTR(v_dep_digits,1,2) || ':' || SUBSTR(v_dep_digits,3,2);
+    ELSIF LENGTH(v_dep_digits) = 3 THEN
+        v_departuretime := '0' || SUBSTR(v_dep_digits,1,1) || ':' || SUBSTR(v_dep_digits,2,2);
+    ELSE
+        v_departuretime := TRIM(REGEXP_REPLACE(v_dep_raw, '[[:cntrl:]]', ''));
+    END IF;
+    v_departuretime := TRIM(v_departuretime);
+
+    -- Minimal required-field validations
+    IF v_scheduleid IS NULL OR v_scheduleid = '' THEN
+        RAISE_APPLICATION_ERROR(-20070, 'ScheduleId is required.');
+    END IF;
+    IF v_busplatform IS NULL OR v_busplatform = '' THEN
+        RAISE_APPLICATION_ERROR(-20071, 'BusPlatform is required.');
+    END IF;
+    IF v_route IS NULL OR v_route = '' THEN
+        RAISE_APPLICATION_ERROR(-20072, 'Route is required.');
+    END IF;
+    IF NOT REGEXP_LIKE(v_departuretime, '^\d{1,2}:\d{2}$') THEN
+        RAISE_APPLICATION_ERROR(-20073, 'DepartureTime badly formatted. Expect HH:MI (eg 09:30).');
+    END IF;
+    IF v_routecost IS NULL THEN
+        RAISE_APPLICATION_ERROR(-20074, 'RouteCost is required.');
+    END IF;
+    IF v_driverid IS NULL OR v_driverid = '' THEN
+        RAISE_APPLICATION_ERROR(-20075, 'DriverId is required.');
+    END IF;
+    IF v_busid IS NULL OR v_busid = '' THEN
+        RAISE_APPLICATION_ERROR(-20076, 'BusId is required.');
+    END IF;
+
+    -- Attempt insert (no pre-FK checks; DB FK will enforce referential integrity)
+    INSERT INTO Schedule (
+      ScheduleId, BusPlatform, Route, DepartureTime, RouteCost, DriverId, BusId
+    ) VALUES (
+      v_scheduleid, v_busplatform, v_route, v_departuretime, v_routecost, v_driverid, v_busid
+    );
+
+    COMMIT;
+
+    -- Print block in the requested style (only Schedule attributes)
+    DBMS_OUTPUT.PUT_LINE(stars);
+    DBMS_OUTPUT.PUT_LINE('BEGIN: Add New Schedule Record');
+    DBMS_OUTPUT.PUT_LINE(stars);
+    DBMS_OUTPUT.PUT_LINE('Successfully inserted schedule record:');
+    DBMS_OUTPUT.PUT_LINE('> Schedule ID   : ' || v_scheduleid);
+    DBMS_OUTPUT.PUT_LINE('> Bus Platform  : ' || v_busplatform);
+    DBMS_OUTPUT.PUT_LINE('> Route         : ' || v_route);
+    DBMS_OUTPUT.PUT_LINE('> DepartureTime : ' || v_departuretime);
+    DBMS_OUTPUT.PUT_LINE('> Route Cost    : RM ' || TO_CHAR(v_routecost, 'FM9990.00'));
+    DBMS_OUTPUT.PUT_LINE('> Driver ID     : ' || v_driverid);
+    DBMS_OUTPUT.PUT_LINE('> Bus ID        : ' || v_busid);
+    DBMS_OUTPUT.PUT_LINE(stars);
+
+EXCEPTION
+    WHEN e_invalid_input THEN
+        -- validation errors raised via RAISE_APPLICATION_ERROR(-2007x,...)
+        ROLLBACK;
+        DBMS_OUTPUT.PUT_LINE('Validation error: ' || SQLERRM);
+        -- do not re-raise: this is an expected business validation failure
+
+    WHEN e_missing_parent THEN
+        -- ORA-02291: integrity constraint violated - parent key not found
+        ROLLBACK;
+        DBMS_OUTPUT.PUT_LINE('Insert failed: missing parent (Driver or Bus). DB error: ' || SQLERRM);
+        -- do not re-raise; caller receives friendly message
+
+    WHEN e_dup_key THEN
+        -- ORA-00001: unique constraint (duplicate key)
+        ROLLBACK;
+        DBMS_OUTPUT.PUT_LINE('Insert failed: duplicate ScheduleId. DB error: ' || SQLERRM);
+        -- do not re-raise; caller receives friendly message
+
+    WHEN OTHERS THEN
+        ROLLBACK;
+        DBMS_OUTPUT.PUT_LINE('Insert failed: ' || SQLERRM);
+        RAISE; -- re-raise unexpected errors so they can be handled upstream
+END prc_insert_schedule;
+/
+
+-- example run
+EXEC prc_insert_schedule('SH0044','3','KUL-NRT','09:30',45,'DV0001','BS0001');

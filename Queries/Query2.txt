@@ -1,0 +1,101 @@
+SET FEEDBACK OFF
+SET VERIFY OFF
+SET TRIMSPOOL ON
+SET TRIMOUT ON
+SET WRAP OFF
+
+SET LINESIZE 160
+SET PAGESIZE 200
+
+CREATE OR REPLACE VIEW V_RENTAL_LATE_COUNT AS
+WITH earliest_per_shop_month AS (
+  SELECT
+    rc.ShopId,
+    TO_CHAR(rc.CollectionDate,'YYYY-MM') AS month_key,
+    MIN(rc.CollectionDate) AS first_paid
+  FROM RentalCollection rc
+  GROUP BY rc.ShopId, TO_CHAR(rc.CollectionDate,'YYYY-MM')
+),
+late_months AS (
+  SELECT ShopId, month_key
+  FROM earliest_per_shop_month
+  WHERE EXTRACT(DAY FROM first_paid) > 7
+),
+late_counts AS (
+  SELECT ShopId, COUNT(*) AS late_months
+  FROM late_months
+  GROUP BY ShopId
+),
+total_months AS (
+  SELECT ShopId, COUNT(DISTINCT TO_CHAR(CollectionDate,'YYYY-MM')) AS total_months_for_shop
+  FROM RentalCollection
+  GROUP BY ShopId
+)
+SELECT
+  s.ShopId,
+  s.ShopName,
+  NVL(lc.late_months, 0) AS late_months,
+  NVL(tm.total_months_for_shop, 0) AS total_months_for_shop,
+  CASE
+    WHEN NVL(tm.total_months_for_shop,0) > 0
+    THEN ROUND( NVL(lc.late_months,0) / tm.total_months_for_shop * 100, 2)
+    ELSE 0
+  END AS late_percent
+FROM Shop s
+LEFT JOIN late_counts lc ON lc.ShopId = s.ShopId
+LEFT JOIN total_months tm ON tm.ShopId = s.ShopId
+;
+
+-- 1) Composite index: RentalCollection(ShopId, CollectionDate)
+BEGIN
+  EXECUTE IMMEDIATE 'CREATE INDEX ix_rc_shop_date ON RentalCollection(ShopId, CollectionDate)';
+EXCEPTION
+  WHEN OTHERS THEN
+    -- -955 name already used; -1408 such column list already indexed
+    IF SQLCODE IN (-955, -1408) THEN NULL; ELSE RAISE; END IF;
+END;
+/
+
+-- 2) Function-based index for month grouping used by the view
+BEGIN
+  EXECUTE IMMEDIATE q'[
+    CREATE INDEX ix_rc_shop_month_char
+    ON RentalCollection(ShopId, TO_CHAR(CollectionDate, 'YYYY-MM'))
+  ]';
+EXCEPTION
+  WHEN OTHERS THEN
+    -- -955 name already used; -1408 duplicate expr; ignore both
+    IF SQLCODE IN (-955, -1408) THEN NULL; ELSE RAISE; END IF;
+END;
+/
+
+-- 3) Join helper for Shop(ShopId) (often exists via PK; ignore if present)
+BEGIN
+  EXECUTE IMMEDIATE 'CREATE INDEX ix_shop_shopid ON Shop(ShopId)';
+EXCEPTION
+  WHEN OTHERS THEN
+    IF SQLCODE IN (-955, -1408) THEN NULL; ELSE RAISE; END IF;
+END;
+/
+
+PROMPT
+PROMPT ==================================================================
+PROMPT |                       Shop late in pay                         |
+PROMPT ==================================================================
+
+COLUMN ShopId                 FORMAT A8     HEADING 'Shop ID'
+COLUMN ShopName               FORMAT A30    HEADING 'Shop Name'
+COLUMN late_months            FORMAT 999    HEADING 'Late Months'
+COLUMN late_percent           FORMAT 990.99 HEADING 'Late Rate (%)'
+
+SELECT
+  ShopId,
+  ShopName,
+  late_months,
+  late_percent
+FROM V_RENTAL_LATE_COUNT
+WHERE late_months > 0
+ORDER BY late_months DESC, ShopName;
+
+SET FEEDBACK ON
+SET VERIFY ON

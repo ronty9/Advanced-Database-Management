@@ -1,0 +1,149 @@
+SET LINESIZE 200
+SET PAGESIZE 200
+
+CLEAR BREAKS
+CLEAR COLUMNS
+CLEAR COMPUTE
+
+-- Safe drops of old views (if present)
+BEGIN
+  EXECUTE IMMEDIATE 'DROP VIEW V_STATION_PROBLEM_DETAIL';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP VIEW V_STATION_PROBLEM_FREQUENCY';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+-- Create Index
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt FROM user_indexes WHERE index_name = 'IDX_REQUEST_REQTYPE_DATE';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE '
+      CREATE INDEX IDX_REQUEST_REQTYPE_DATE
+      ON Request(RequestType, RequestDate)
+    ';
+    DBMS_OUTPUT.PUT_LINE('Created index IDX_REQUEST_REQTYPE_DATE');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Index IDX_REQUEST_REQTYPE_DATE already exists - skipping');
+  END IF;
+END;
+/
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt FROM user_indexes WHERE index_name = 'IDX_REQUEST_MEMBER_STAFF';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE '
+      CREATE INDEX IDX_REQUEST_MEMBER_STAFF
+      ON Request(MemberId, StaffId)
+    ';
+    DBMS_OUTPUT.PUT_LINE('Created index IDX_REQUEST_MEMBER_STAFF');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Index IDX_REQUEST_MEMBER_STAFF already exists - skipping');
+  END IF;
+END;
+/
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt FROM user_indexes WHERE index_name = 'IDX_MAINT_REQUESTID_STATUS';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE '
+      CREATE INDEX IDX_MAINT_REQUESTID_STATUS
+      ON Maintenance(RequestId, MaintenanceStatus)
+    ';
+    DBMS_OUTPUT.PUT_LINE('Created index IDX_MAINT_REQUESTID_STATUS');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Index IDX_MAINT_REQUESTID_STATUS already exists - skipping');
+  END IF;
+END;
+/
+
+
+-- Create views (detail + frequency)
+CREATE OR REPLACE VIEW V_STATION_PROBLEM_DETAIL AS
+SELECT
+  r.RequestId,
+  r.RequestDate,
+  r.RequestType,
+  r.RequestDetail,
+  CASE
+    WHEN UPPER(TRIM(m.MaintenanceStatus)) = 'COMPLETED' THEN 'Completed'
+    WHEN UPPER(TRIM(m.MaintenanceStatus)) = 'REJECTED'  THEN 'Rejected'
+    ELSE 'Pending'
+  END AS StatusNormalized,
+  CASE WHEN r.MemberId IS NOT NULL THEN 'Member'
+       WHEN r.StaffId  IS NOT NULL THEN 'Staff'
+       ELSE 'Unknown' END AS ReporterType,
+  COALESCE(
+    (SELECT TRIM(mb.FirstName || ' ' || mb.LastName) FROM Member mb WHERE mb.MemberId = r.MemberId),
+    (SELECT TRIM(sf.StaffFirstName || ' ' || sf.StaffLastName) FROM Staff sf WHERE sf.StaffId = r.StaffId),
+    'Unknown'
+  ) AS ReporterName
+FROM Request r
+LEFT JOIN Maintenance m ON m.RequestId = r.RequestId;
+/
+
+CREATE OR REPLACE VIEW V_STATION_PROBLEM_FREQUENCY AS
+SELECT
+  RequestType AS ProblemType,
+  SUM(CASE WHEN StatusNormalized = 'Pending'   THEN 1 ELSE 0 END) AS PendingCount,
+  SUM(CASE WHEN StatusNormalized = 'Completed' THEN 1 ELSE 0 END) AS CompletedCount,
+  SUM(CASE WHEN StatusNormalized = 'Rejected'  THEN 1 ELSE 0 END) AS RejectedCount,
+  MAX(RequestDate) AS LastReportDate_raw,
+  COUNT(*) AS TotalRequests
+FROM V_STATION_PROBLEM_DETAIL
+GROUP BY RequestType;
+/
+
+-- DETAIL REPORT
+TTITLE LEFT '== Station Problems Detail ==' SKIP 1
+
+COLUMN RequestId        FORMAT A8   HEADING 'Req ID'
+COLUMN RequestDate      FORMAT A12  HEADING 'Request Date'
+COLUMN RequestType      FORMAT A30  HEADING 'Problem Type'
+COLUMN RequestDetail    FORMAT A35  HEADING 'Detail'
+COLUMN StatusNormalized FORMAT A15  HEADING 'Status'
+COLUMN ReporterType     FORMAT A12  HEADING 'Type'
+COLUMN ReporterName     FORMAT A35  HEADING 'Reporter Name'
+
+SELECT
+  RequestId,
+  TO_CHAR(RequestDate,'DD/MM/YYYY') AS RequestDate,
+  RequestType,
+  SUBSTR(RequestDetail,1,45) AS RequestDetail,
+  StatusNormalized AS Status,
+  ReporterType,
+  ReporterName
+FROM V_STATION_PROBLEM_DETAIL
+ORDER BY DECODE(StatusNormalized,'Pending',1,'Rejected',2,'Completed',3,4), RequestDate DESC, RequestType;
+
+-- SUMMARY REPORT (Total last column)
+TTITLE LEFT '== Station Problems Summary ==' SKIP 1
+
+COLUMN ProblemType    FORMAT A30 HEADING 'Problem Type'
+COLUMN PendingCount   FORMAT 99999 HEADING 'Pending'
+COLUMN CompletedCount FORMAT 99999 HEADING 'Completed'
+COLUMN RejectedCount  FORMAT 99999 HEADING 'Rejected'
+COLUMN LastReport     FORMAT A12   HEADING 'Last Report'
+COLUMN TotalRequests  FORMAT 99999 HEADING 'Total'
+
+COMPUTE SUM LABEL 'Overall Total' OF TotalRequests ON REPORT
+BREAK ON REPORT
+
+SELECT
+  ProblemType,
+  PendingCount,
+  CompletedCount,
+  RejectedCount,
+  TO_CHAR(LastReportDate_raw,'DD/MM/YYYY') AS LastReport,
+  TotalRequests
+FROM V_STATION_PROBLEM_FREQUENCY
+ORDER BY TotalRequests DESC;
+
+TTITLE OFF

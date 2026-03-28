@@ -1,0 +1,283 @@
+SET DEFINE OFF
+SET SERVEROUTPUT ON
+SET LINESIZE 200
+SET PAGESIZE 200
+
+CREATE OR REPLACE FUNCTION GET_CURRENT_DATETIME
+RETURN VARCHAR2
+IS
+BEGIN
+  RETURN TO_CHAR(SYSDATE,'DD/MM/YYYY HH24:MI:SS');
+END GET_CURRENT_DATETIME;
+/
+
+CREATE OR REPLACE PROCEDURE PROC_CREATE_RESERVATION_AUTO(
+  p_memberid       IN Member.MemberId%TYPE,
+  p_ticket_csv     IN VARCHAR2 DEFAULT NULL,
+  p_ticket_count   IN PLS_INTEGER DEFAULT 0,
+  p_scheduleid     IN Ticket.ScheduleId%TYPE DEFAULT NULL,
+  p_tickettype     IN Ticket.TicketType%TYPE DEFAULT 'Adult',
+  p_price          IN Ticket.TicketAmount%TYPE DEFAULT NULL,
+  p_start_seat     IN PLS_INTEGER DEFAULT 1,
+  p_payment_method IN VARCHAR2 DEFAULT NULL
+) IS
+  v_fname    Member.FirstName%TYPE;
+  v_lname    Member.LastName%TYPE;
+
+  v_idx      PLS_INTEGER := 1;
+  v_tok      VARCHAR2(100);
+  v_comma    PLS_INTEGER;
+  v_to_reserve SYS.ODCIVARCHAR2LIST := SYS.ODCIVARCHAR2LIST();
+  v_ticket_price Ticket.TicketAmount%TYPE;
+
+  v_maxnum   NUMBER := 0;
+  v_nextnum  NUMBER := 0;
+  v_newtid   Ticket.TicketId%TYPE;
+  v_seatno   PLS_INTEGER;
+
+  v_resnum   NUMBER;
+  v_newresid Reservation.ReservationId%TYPE;
+  v_paynum   NUMBER;
+  v_newpayid Payment.PaymentId%TYPE;
+  v_total    NUMBER := 0;
+  v_time_str Reservation.ReservationTime%TYPE;
+
+  v_method_norm VARCHAR2(30);
+  v_cnt NUMBER := 0;
+
+  -- printing helpers using GET_CURRENT_DATETIME
+  v_now       VARCHAR2(20);
+  v_date_str  VARCHAR2(10);
+  v_time_short VARCHAR2(5);
+
+  PROCEDURE add_to_reserve(p_tid VARCHAR2, p_price NUMBER) IS
+  BEGIN
+    v_to_reserve.EXTEND;
+    v_to_reserve(v_to_reserve.COUNT) := p_tid;
+    v_total := NVL(v_total,0) + NVL(p_price,0);
+  END;
+
+  -- small helper to center text in n chars
+  FUNCTION center_txt(p_text VARCHAR2, p_width PLS_INTEGER) RETURN VARCHAR2 IS
+    v_len PLS_INTEGER := NVL(LENGTH(TRIM(p_text)),0);
+    v_left PLS_INTEGER := GREATEST(0, FLOOR((p_width - v_len)/2));
+  BEGIN
+    RETURN RPAD(' ', v_left) || TRIM(p_text);
+  END;
+
+BEGIN
+  v_seatno := NVL(p_start_seat,1);
+
+  -- basic checks
+  IF p_memberid IS NULL OR TRIM(p_memberid) = '' THEN
+    RAISE_APPLICATION_ERROR(-20001,'MemberId must be supplied.');
+  END IF;
+
+  IF p_ticket_count <= 0 AND (p_ticket_csv IS NULL OR TRIM(p_ticket_csv) = '') THEN
+    RAISE_APPLICATION_ERROR(-20002,'Either p_ticket_count > 0 (auto-create) or p_ticket_csv must be provided.');
+  END IF;
+
+  IF p_ticket_count > 0 AND (p_scheduleid IS NULL OR TRIM(p_scheduleid) = '') THEN
+    RAISE_APPLICATION_ERROR(-20003,'p_scheduleid is required when auto-creating tickets.');
+  END IF;
+
+  -- fetch member name (fail if not exists)
+  BEGIN
+    SELECT FirstName, LastName
+      INTO v_fname, v_lname
+      FROM Member
+     WHERE MemberId = p_memberid;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(-20004,'Member '||p_memberid||' not found.');
+  END;
+
+  -- normalise payment method (optional)
+  IF p_payment_method IS NOT NULL THEN
+    CASE LOWER(TRIM(p_payment_method))
+      WHEN 'cash' THEN v_method_norm := 'Cash';
+      WHEN 'online banking' THEN v_method_norm := 'Online Banking';
+      WHEN 'online' THEN v_method_norm := 'Online Banking';
+      WHEN 'qr' THEN v_method_norm := 'QR Payment';
+      WHEN 'qr payment' THEN v_method_norm := 'QR Payment';
+      WHEN 'card' THEN v_method_norm := 'Credit/Debit';
+      WHEN 'credit' THEN v_method_norm := 'Credit/Debit';
+      WHEN 'debit' THEN v_method_norm := 'Credit/Debit';
+      ELSE
+        RAISE_APPLICATION_ERROR(-20020,'Unsupported payment method: '||p_payment_method||'. Use Cash, Online Banking, QR Payment or Credit/Debit.');
+    END CASE;
+  ELSE
+    v_method_norm := NULL;
+  END IF;
+
+  IF p_ticket_count > 0 THEN
+    SELECT NVL(MAX(TO_NUMBER(REGEXP_REPLACE(TicketId,'[^0-9]',''))),0)
+      INTO v_maxnum
+      FROM Ticket;
+
+    v_nextnum := v_maxnum;
+
+    FOR i IN 1..p_ticket_count LOOP
+      v_nextnum := v_nextnum + 1;
+      -- keep 8 numeric digits so result becomes e.g. TK00006001
+      v_newtid := 'TK' || LPAD(TO_CHAR(v_nextnum),8,'0');
+      INSERT INTO Ticket(TicketId, ScheduleId, TicketType, SeatNo, TicketAmount, TicketDate)
+      VALUES (
+        v_newtid,
+        p_scheduleid,
+        p_tickettype,
+        'S' || LPAD(TO_CHAR(v_seatno), 2, '0'),
+        NVL(p_price, 0),
+        TRUNC(SYSDATE)
+      );
+
+      add_to_reserve(v_newtid, NVL(p_price,0));
+      v_seatno := v_seatno + 1;
+    END LOOP;
+  END IF;
+
+  IF p_ticket_csv IS NOT NULL AND TRIM(p_ticket_csv) <> '' THEN
+    v_idx := 1;
+    LOOP
+      v_comma := INSTR(p_ticket_csv, ',', v_idx);
+      IF v_comma = 0 THEN
+        v_tok := TRIM(SUBSTR(p_ticket_csv, v_idx));
+      ELSE
+        v_tok := TRIM(SUBSTR(p_ticket_csv, v_idx, v_comma - v_idx));
+      END IF;
+
+      EXIT WHEN v_tok IS NULL;
+
+      -- must exist in Ticket table (explicit list expects existing rows)
+      BEGIN
+        SELECT TicketAmount INTO v_ticket_price FROM Ticket WHERE TicketId = v_tok;
+      EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+          RAISE_APPLICATION_ERROR(-20010,'Ticket '||v_tok||' does not exist (explicit-ticket mode).');
+      END;
+
+      SELECT COUNT(*) INTO v_cnt FROM ReservationDetail rd WHERE rd.TicketId = v_tok
+        AND NVL(UPPER(rd.ReservationStatus),'') = 'RESERVED';
+
+      IF v_cnt > 0 THEN
+        -- skip already-reserved in explicit mode
+        DBMS_OUTPUT.PUT_LINE('Note: ticket '||v_tok||' already reserved -> skipped');
+      ELSE
+        add_to_reserve(v_tok, v_ticket_price);
+      END IF;
+
+      IF v_comma = 0 THEN
+        EXIT;
+      ELSE
+        v_idx := v_comma + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  -- ensure not empty
+  IF v_to_reserve.COUNT = 0 THEN
+    RAISE_APPLICATION_ERROR(-20011,'No tickets available to reserve after processing input.');
+  END IF;
+
+  LOCK TABLE Reservation IN EXCLUSIVE MODE;
+  SELECT NVL(MAX(TO_NUMBER(REGEXP_REPLACE(ReservationId,'[^0-9]',''))),0) + 1
+    INTO v_resnum FROM Reservation;
+
+  v_newresid := 'RS' || LPAD(TO_CHAR(v_resnum),6,'0');
+  v_time_str := TO_CHAR(SYSDATE,'HH24MISS'); -- kept for stored format
+
+  INSERT INTO Reservation(ReservationId, ReservationDate, ReservationTime, MemberId)
+  VALUES (v_newresid, TRUNC(SYSDATE), v_time_str, p_memberid);
+
+  -- insert ReservationDetail rows for each ticket
+  FOR i IN 1 .. v_to_reserve.COUNT LOOP
+    INSERT INTO ReservationDetail(ReservationId, TicketId, ReservationStatus)
+    VALUES (v_newresid, v_to_reserve(i), 'Reserved');
+  END LOOP;
+
+
+  -- Create Payment (if requested)
+  IF v_method_norm IS NOT NULL THEN
+    SELECT NVL(MAX(TO_NUMBER(REGEXP_REPLACE(PaymentId,'[^0-9]',''))),0) + 1 INTO v_paynum FROM Payment;
+    v_newpayid := 'PM' || LPAD(TO_CHAR(v_paynum),6,'0');
+
+    INSERT INTO Payment(PaymentId, PaymentAmount, PaymentDate, PaymentTime, PaymentMethod, PaymentStatus, ReservationId)
+    VALUES (v_newpayid, v_total, TRUNC(SYSDATE), TO_CHAR(SYSDATE,'HH24MISS'), v_method_norm, 'Successful', v_newresid);
+  ELSE
+    v_newpayid := NULL;
+  END IF;
+
+  COMMIT;
+
+  -- Print Receipt (detailed) using GET_CURRENT_DATETIME
+  v_now := GET_CURRENT_DATETIME;         -- 'DD/MM/YYYY HH24:MI:SS'
+  v_date_str := SUBSTR(v_now,1,10);
+  v_time_short := SUBSTR(v_now,12,5);
+
+  DECLARE
+    c_total_width CONSTANT PLS_INTEGER := 100;
+    c_tkid_w CONSTANT PLS_INTEGER := 14;
+    c_seat_w CONSTANT PLS_INTEGER := 8;
+    c_amt_w  CONSTANT PLS_INTEGER := 13;
+    v_title VARCHAR2(200) := 'Top-level: Reservation Receipt';
+    v_line VARCHAR2(400);
+  BEGIN
+    v_line := RPAD('=',c_total_width,'=');
+    DBMS_OUTPUT.PUT_LINE(v_line);
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD(' ',2) || RPAD(center_txt(v_title, c_total_width-6), c_total_width-6) || RPAD(' ',2) || '|');
+    DBMS_OUTPUT.PUT_LINE(v_line);
+
+    DBMS_OUTPUT.PUT_LINE(RPAD('Reservation ID : ' || v_newresid, 48) ||
+                         RPAD('Date: ' || v_date_str, 30) ||
+                         'Time: ' || v_time_short);
+    DBMS_OUTPUT.PUT_LINE(RPAD('Member         : ' || p_memberid || ' - ' || NVL(v_fname,'') || ' ' || NVL(v_lname,''), c_total_width));
+    DBMS_OUTPUT.PUT_LINE(RPAD('-', c_total_width, '-'));
+
+    DBMS_OUTPUT.PUT_LINE(RPAD('TicketId', c_tkid_w) || RPAD('Seat', c_seat_w) || LPAD('Amount(RM)', c_amt_w) || RPAD('  ',2) || 'TicketDate');
+    DBMS_OUTPUT.PUT_LINE(RPAD('-', c_total_width, '-'));
+
+    FOR r IN (
+      SELECT rd.TicketId, t.SeatNo, t.TicketAmount, t.TicketDate
+      FROM ReservationDetail rd
+      JOIN Ticket t ON rd.TicketId = t.TicketId
+      WHERE rd.ReservationId = v_newresid
+      ORDER BY rd.TicketId
+    ) LOOP
+      DBMS_OUTPUT.PUT_LINE(RPAD(r.TicketId, c_tkid_w) ||
+                           RPAD(NVL(r.SeatNo,'-'), c_seat_w) ||
+                           LPAD(TO_CHAR(NVL(r.TicketAmount,0),'FM99990.00'), c_amt_w) || '  ' ||
+                           TO_CHAR(r.TicketDate,'DD/MM/YYYY'));
+    END LOOP;
+
+    DBMS_OUTPUT.PUT_LINE(RPAD('-', c_total_width, '-'));
+
+    -- Tickets & Method on one line, total on its own right-aligned
+    DBMS_OUTPUT.PUT_LINE(
+      RPAD('Tickets reserved : ' || v_to_reserve.COUNT, c_total_width-40)
+      || RPAD('Method:', 10)
+      || ' ' || NVL(v_method_norm, '(none)')
+    );
+
+    DBMS_OUTPUT.PUT_LINE(
+      RPAD(' ', c_total_width-37) ||
+      'Total (RM)       : ' || LPAD(TO_CHAR(v_total,'FM999G999D00'), 2)
+    );
+
+    DBMS_OUTPUT.PUT_LINE(v_line);
+  END;
+
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    ROLLBACK;
+    RAISE_APPLICATION_ERROR(-20004,'Member '||p_memberid||' not found.');
+  WHEN OTHERS THEN
+    ROLLBACK;
+    RAISE;
+END PROC_CREATE_RESERVATION_AUTO;
+/
+	
+EXEC PROC_CREATE_RESERVATION_AUTO('MB0101', NULL, 2, 'SH0041', 'Adult', 18, 1, 'Cash');
+
+-- Exception Test
+-- EXEC PROC_CREATE_RESERVATION_AUTO('MB9999', NULL, 2, 'SH0041', 'Adult', 18, 1, 'Card');
+-- EXEC PROC_CREATE_RESERVATION_AUTO('MB0101', NULL, 2, 'SH0041', 'Adult', 18, 1, 'Bitcoin');

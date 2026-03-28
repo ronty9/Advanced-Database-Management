@@ -1,0 +1,254 @@
+SET SERVEROUTPUT ON ;
+SET LINESIZE 160;
+SET PAGESIZE 500;
+
+CREATE OR REPLACE PROCEDURE prc_drv_top5 IS
+
+  -- driver cols
+  v_driverId      Driver.DriverId%TYPE;
+  v_driverName    Driver.DriverName%TYPE;
+  v_driverContact Driver.DriverContact%TYPE;
+
+  -- assignment cols
+  v_schedId       Schedule.ScheduleId%TYPE;
+  v_jobStatus     DriverList.JobStatus%TYPE;
+  v_route         Schedule.Route%TYPE;
+  v_departTime    Schedule.DepartureTime%TYPE;
+  v_busId         Schedule.BusId%TYPE;
+  v_busPlatform   Schedule.BusPlatform%TYPE;
+  v_routeCost     Schedule.RouteCost%TYPE;
+
+  -- counters used inside loop
+  v_assign_count   NUMBER := 0;
+  v_primary_count  NUMBER := 0;
+  v_codriver_count NUMBER := 0;
+
+  -- totals for overall summary
+  v_total_drivers NUMBER := 0;
+  v_total_assigns NUMBER := 0;
+  v_total_primary NUMBER := 0;
+  v_total_codrive NUMBER := 0;
+
+  -- top count for the single driver fetched
+  v_top_cnt NUMBER := 0;
+
+  -- ranking counter
+  v_rank NUMBER := 0;
+
+  -- formatting
+  c_line_width CONSTANT PLS_INTEGER := 102;  -- interior width used previously
+  v_row VARCHAR2(2000);
+  v_len NUMBER;
+  v_needed NUMBER;
+
+  -- Cursors
+  CURSOR c_top5 IS
+    SELECT DriverId, DriverName, cnt FROM (
+      SELECT d.DriverId, d.DriverName, COUNT(*) AS cnt
+      FROM DriverList dl
+      JOIN Driver d ON dl.DriverId = d.DriverId
+      GROUP BY d.DriverId, d.DriverName
+      ORDER BY COUNT(*) DESC
+    )
+    WHERE ROWNUM <= 5;
+
+  CURSOR c_assign (p_driverid IN Driver.DriverId%TYPE) IS
+    SELECT dl.ScheduleId, dl.JobStatus, s.Route, s.DepartureTime, s.BusId, s.BusPlatform, s.RouteCost
+    FROM DriverList dl
+    JOIN Schedule s ON dl.ScheduleId = s.ScheduleId
+    WHERE dl.DriverId = p_driverid
+    ORDER BY s.DepartureTime, dl.ScheduleId;
+
+  -- Helpers
+  PROCEDURE put_sep(ch IN VARCHAR2) IS
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD(ch, c_line_width, ch) || '+');
+  END;
+
+  -- generic printer: pass a full line starting with '|' and ending with '|'
+  PROCEDURE print_row(raw IN VARCHAR2) IS
+  BEGIN
+    v_row := raw;
+    v_len := LENGTH(v_row);
+    v_needed := (c_line_width + 2) - v_len; -- +2 accounts for the two border chars included in print strings
+    IF v_needed > 0 THEN
+      v_row := v_row || RPAD(' ', v_needed);
+    ELSIF v_needed < 0 THEN
+      v_row := SUBSTR(v_row, 1, c_line_width + 2);
+    END IF;
+    DBMS_OUTPUT.PUT_LINE(v_row);
+  END;
+
+  -- new helper: left text on the line, right_text aligned to the far right before the final '|'
+  PROCEDURE print_row_right(left_txt IN VARCHAR2, right_txt IN VARCHAR2) IS
+    inner_len PLS_INTEGER := c_line_width - 1;
+    middle VARCHAR2(2000);
+    pad_len PLS_INTEGER;
+    l_left VARCHAR2(1000);
+    l_right VARCHAR2(1000);
+  BEGIN
+    -- copy IN params to locals (IN parameters are read-only)
+    l_left := NVL(left_txt,'');
+    l_right := NVL(right_txt,'');
+
+    pad_len := inner_len - LENGTH(l_left) - LENGTH(l_right);
+    IF pad_len < 1 THEN
+      -- if not enough space, truncate left_txt to make room for right_txt
+      IF LENGTH(l_left) > inner_len - LENGTH(l_right) THEN
+        l_left := SUBSTR(l_left, 1, GREATEST(0, inner_len - LENGTH(l_right)));
+        pad_len := 1;
+      ELSE
+        pad_len := 1;
+      END IF;
+    END IF;
+
+    middle := l_left || RPAD(' ', pad_len) || l_right;
+    -- build full line with leading '| ' and trailing '|'
+    print_row('| ' || RPAD(middle, inner_len) || '|');
+  END;
+
+BEGIN
+  -- precompute totals
+  SELECT COUNT(*) INTO v_total_drivers FROM Driver;
+  SELECT COUNT(*) INTO v_total_assigns FROM DriverList;
+  SELECT NVL(SUM(CASE WHEN UPPER(NVL(JobStatus,' ')) LIKE 'PRIMARY' THEN 1 ELSE 0 END),0)
+    INTO v_total_primary FROM DriverList;
+  v_total_codrive := v_total_assigns - v_total_primary;
+
+  -- Header box: put 'Generated' at bottom-right of header using print_row_right
+  put_sep('=');
+  print_row('|                                  TOP 5 OVERWORKED DRIVERS - SUMMARY                                  |');
+  put_sep('=');
+
+  -- A few metadata lines; the last one includes Generated at the right
+  print_row('| ' || RPAD('Reporting : Full dataset (no date filter)', c_line_width-1) || '|');
+  print_row('| ' || RPAD('Top N     : 5', c_line_width-1) || '|');
+
+  -- compose right-aligned generate stamp
+  print_row_right('Total assignments in dataset : ' || TO_CHAR(v_total_assigns),
+                  'Generated: ' || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS' || ' '));
+
+  put_sep('=');
+  DBMS_OUTPUT.PUT_LINE(CHR(10));
+
+  -- Outer: top 5 drivers cursor
+  OPEN c_top5;
+  LOOP
+    FETCH c_top5 INTO v_driverId, v_driverName, v_top_cnt;
+    EXIT WHEN c_top5%NOTFOUND;
+
+    -- increment rank and print Top N line BEFORE the driver block
+    v_rank := v_rank + 1;
+    put_sep('=');
+    print_row('| ' || RPAD('No ' || TO_CHAR(v_rank), c_line_width-1) || '|');
+
+    -- reset per-driver counters
+    v_assign_count := 0;
+    v_primary_count := 0;
+    v_codriver_count := 0;
+
+    -- fetch contact if exists
+    BEGIN
+      SELECT DriverContact INTO v_driverContact FROM Driver WHERE DriverId = v_driverId;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      v_driverContact := NULL;
+    END;
+
+    -- driver header block
+    put_sep('-');
+    print_row('| ' || RPAD('Driver : ' || NVL(v_driverName,'-') || '   (ID: ' || NVL(TO_CHAR(v_driverId),'-') || ')', c_line_width-1) || '|');
+    print_row('| ' || RPAD('Contact: ' || NVL(v_driverContact,'-'), c_line_width-1) || '|');
+    put_sep('-');
+
+    -- print column header inside each driver block
+    v_row := '| ' || RPAD('SCHEDULE_ID ',12) || ' | ' || RPAD('ROUTE',24) || ' | ' || RPAD('DEPART',10) ||
+             ' | ' || RPAD('BUS_ID',8) || ' | ' || RPAD('PLATFORM',8) || ' | ' || RPAD('JOB_STATUS',12) ||
+             ' | ' || RPAD('COST',8) || ' |';
+    print_row(v_row);
+    put_sep('-');
+
+    -- inner: list assignments and count primary/co-driver
+    OPEN c_assign(v_driverId);
+    LOOP
+      FETCH c_assign INTO v_schedId, v_jobStatus, v_route, v_departTime, v_busId, v_busPlatform, v_routeCost;
+      EXIT WHEN c_assign%NOTFOUND;
+
+      -- accumulate
+      v_assign_count := v_assign_count + 1;
+      IF UPPER(NVL(v_jobStatus,' ')) LIKE 'PRIMARY' THEN
+        v_primary_count := v_primary_count + 1;
+      ELSE
+        v_codriver_count := v_codriver_count + 1;
+      END IF;
+
+      v_row := '| ' ||
+               RPAD(NVL(TO_CHAR(v_schedId),'-'),12) || ' | ' ||
+               RPAD(NVL(v_route,'-'),24) || ' | ' ||
+               RPAD(NVL(TO_CHAR(v_departTime),'-'),10) || ' | ' ||
+               RPAD(NVL(TO_CHAR(v_busId),'-'),8) || ' | ' ||
+               RPAD(NVL(TO_CHAR(v_busPlatform),'-'),8) || ' | ' ||
+               RPAD(NVL(v_jobStatus,'-'),12) || ' | ' ||
+               RPAD(TO_CHAR(NVL(v_routeCost,0),'FM99990.00'),8) || ' |';
+      print_row(v_row);
+    END LOOP;
+    CLOSE c_assign;
+
+    -- driver summary (assign, primary, co-driver and %Primary)
+    DECLARE
+      v_pct_primary NUMBER := 0;
+    BEGIN
+      IF v_assign_count > 0 THEN
+        v_pct_primary := ROUND((v_primary_count / v_assign_count) * 100, 2);
+      ELSE
+        v_pct_primary := 0;
+      END IF;
+
+      put_sep('-');
+      print_row('| ' || RPAD('Driver Summary: Assignments = ' || TO_CHAR(v_assign_count)
+                       || '   Primary = ' || TO_CHAR(v_primary_count)
+                       || '   Co-Driver = ' || TO_CHAR(v_codriver_count)
+                       || '   %Primary = ' || TO_CHAR(v_pct_primary) || '%', c_line_width-1) || '|');
+      put_sep('=');
+    END;
+
+    DBMS_OUTPUT.PUT_LINE(CHR(10));
+  END LOOP;
+  CLOSE c_top5;
+
+  -- overall summary (with inline percentages and average)
+  DECLARE
+    v_pct_primary NUMBER := 0;
+    v_pct_co NUMBER := 0;
+    v_avg_assigns NUMBER := 0;
+  BEGIN
+    IF v_total_assigns > 0 THEN
+      v_pct_primary := ROUND((v_total_primary / v_total_assigns) * 100, 2);
+      v_pct_co := ROUND((v_total_codrive / v_total_assigns) * 100, 2);
+    END IF;
+    IF v_total_drivers > 0 THEN
+      v_avg_assigns := ROUND(v_total_assigns / v_total_drivers, 2);
+    END IF;
+
+    put_sep('=');
+    print_row('| ' || RPAD('OVERALL DRIVER ASSIGNMENT SUMMARY', c_line_width-1) || '|');
+    put_sep('=');
+    print_row('| ' || RPAD('Total Drivers              : ' || TO_CHAR(v_total_drivers), c_line_width-1) || '|');
+    print_row('| ' || RPAD('Total Assignments (all)    : ' || TO_CHAR(v_total_assigns), c_line_width-1) || '|');
+    print_row('| ' || RPAD('Total Primary assignments  : ' || TO_CHAR(v_total_primary) || ' (' || TO_CHAR(v_pct_primary) || ' %)', c_line_width-1) || '|');
+    print_row('| ' || RPAD('Total Co-Driver assign.    : ' || TO_CHAR(v_total_codrive)  || ' (' || TO_CHAR(v_pct_co) || ' %)', c_line_width-1) || '|');
+    print_row('| ' || RPAD('Average assignments/driver : ' || TO_CHAR(v_avg_assigns), c_line_width-1) || '|');
+    put_sep('=');
+    print_row('============================================ End Of Report =============================================');
+
+  END;
+
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR: ' || SQLERRM);
+    BEGIN
+      IF c_top5%ISOPEN THEN CLOSE c_top5; END IF;
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+END prc_drv_top5;
+/
+
+EXEC prc_drv_top5;

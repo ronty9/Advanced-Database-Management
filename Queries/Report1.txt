@@ -1,0 +1,297 @@
+-- prevent '&' substitution prompts
+SET DEFINE OFF;
+SET VERIFY OFF;
+
+SET SERVEROUTPUT ON SIZE 1000000
+SET LINESIZE 320
+SET PAGESIZE 200
+
+DECLARE
+   R c_shops IS
+    SELECT DISTINCT ShopId
+    FROM RentalCollection
+    WHERE ShopId IS NOT NULL
+    ORDER BY ShopId;
+
+  CURSOR c_rows(p_shop VARCHAR2, p_month VARCHAR2) IS
+    SELECT CollectionDate
+    FROM RentalCollection
+    WHERE ShopId = p_shop
+      AND TO_CHAR(NVL(CollectionDate, SYSDATE), 'MM') = p_month
+    ORDER BY CollectionDate NULLS LAST;
+
+  TYPE t_names IS TABLE OF VARCHAR2(20) INDEX BY PLS_INTEGER;
+  month_names t_names;
+
+  TYPE t_counts IS TABLE OF PLS_INTEGER INDEX BY PLS_INTEGER;
+  month_late_counts t_counts;       -- per-shop late counts (Jan..Jun)
+  month_total_pay  t_counts;        -- overall pay counts per month
+  month_total_late t_counts;        -- overall late counts per month
+
+  v_shop        VARCHAR2(30);
+  v_month_str   VARCHAR2(2);
+  v_col_date    DATE;
+  v_total_pay   PLS_INTEGER;
+  v_total_late  PLS_INTEGER;
+  v_pct         NUMBER;
+
+  -- column width used in header build (same as your code)
+  v_col_width   PLS_INTEGER := 8;
+
+  -- title used by the report
+  v_title       VARCHAR2(200) := 'Shop Monthly Late Payment Pivot (Jan–Jun)';
+
+  -- SUMMARY box variables remain (unchanged)
+  s_hdr         VARCHAR2(4000);
+  s_inner_len   PLS_INTEGER;
+  s_border_top  VARCHAR2(4000);
+  s_border_sep  VARCHAR2(4000);
+  s_border_bot  VARCHAR2(4000);
+
+  ----------------------------------------------------------------------------
+  -- Small convenience: print three parts concatenated (mimics multi-arg PUT_LINE)
+  ----------------------------------------------------------------------------
+  PROCEDURE PUT3(p_left IN VARCHAR2, p_mid IN VARCHAR2, p_right IN VARCHAR2) IS
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE(p_left || p_mid || p_right);
+  END PUT3;
+
+  ----------------------------------------------------------------------------
+  -- PRINT_CENTERED_HEADER:
+  -- builds the same header-line used in your report (with ' | ' separators),
+  -- computes the box inner width, then prints:
+  --   +-----...-----+
+  --   |   centered title   |
+  --   |-----...-----|
+  --   |header columns...  |
+  --   |-----...-----|
+  ----------------------------------------------------------------------------
+  PROCEDURE PRINT_CENTERED_HEADER(p_title IN VARCHAR2) IS
+    l_hdr      VARCHAR2(4000);
+    l_inner    PLS_INTEGER;
+    l_top      VARCHAR2(4000);
+    l_sep      VARCHAR2(4000);
+    l_bot      VARCHAR2(4000);
+    l_leftpad  PLS_INTEGER;
+    l_rightpad PLS_INTEGER;
+    l_len_hdr  PLS_INTEGER;
+    -- local helper to build the header string
+    FUNCTION build_hdr RETURN VARCHAR2 IS
+      tmp VARCHAR2(4000);
+    BEGIN
+      tmp := RPAD('ShopId',12)
+             || ' | ' || RPAD(month_names(1), v_col_width)
+             || ' | ' || RPAD(month_names(2), v_col_width)
+             || ' | ' || RPAD(month_names(3), v_col_width)
+             || ' | ' || RPAD(month_names(4), v_col_width)
+             || ' | ' || RPAD(month_names(5), v_col_width)
+             || ' | ' || RPAD(month_names(6), v_col_width)
+             || ' | ' || RPAD('TotalLate',10) || ' | ' || RPAD('LatePct',8);
+      RETURN tmp;
+    END build_hdr;
+  BEGIN
+    -- build header string and compute inner width
+    l_hdr := build_hdr;
+    l_len_hdr := LENGTH(l_hdr);
+    l_inner := GREATEST(l_len_hdr, LENGTH(p_title));
+
+    -- ensure header exactly l_inner long (pad or trim)
+    IF l_len_hdr < l_inner THEN
+      l_hdr := RPAD(l_hdr, l_inner);
+    ELSIF l_len_hdr > l_inner THEN
+      l_hdr := SUBSTR(l_hdr,1,l_inner);
+    END IF;
+
+    l_top := '+' || RPAD('-', l_inner, '-') || '+';
+    l_sep := '|' || RPAD('-', l_inner, '-') || '|';
+    l_bot := l_top;
+
+    -- center title inside l_inner
+    IF LENGTH(p_title) >= l_inner THEN
+      DBMS_OUTPUT.PUT_LINE('|' || SUBSTR(p_title,1,l_inner) || '|');
+    ELSE
+      l_leftpad := FLOOR((l_inner - LENGTH(p_title)) / 2);
+      l_rightpad := l_inner - LENGTH(p_title) - l_leftpad;
+      DBMS_OUTPUT.PUT_LINE(l_top);
+      DBMS_OUTPUT.PUT_LINE('|' || RPAD(' ', l_leftpad) || p_title || RPAD(' ', l_rightpad) || '|');
+      DBMS_OUTPUT.PUT_LINE(l_sep);
+      DBMS_OUTPUT.PUT_LINE('|' || l_hdr || '|');
+      DBMS_OUTPUT.PUT_LINE(l_sep);
+    END IF;
+  END PRINT_CENTERED_HEADER;
+
+  -- build summary borders (unchanged)
+  PROCEDURE build_summary_borders IS
+  BEGIN
+    s_hdr := RPAD('Month',12) || ' | ' || RPAD('Payments',10) || ' | ' || RPAD('LateCount',10) || ' | ' || RPAD('LatePct',8);
+    s_inner_len := LENGTH(s_hdr);
+    s_border_top := '+' || RPAD('-', s_inner_len, '-') || '+';
+    s_border_sep := '|' || RPAD('-', s_inner_len, '-') || '|';
+    s_border_bot := s_border_top;
+  END;
+
+BEGIN
+  -- month names
+  month_names(1) := 'January';
+  month_names(2) := 'February';
+  month_names(3) := 'March';
+  month_names(4) := 'April';
+  month_names(5) := 'May';
+  month_names(6) := 'June';
+
+  --------------------------------------------------------------------------
+  -- HEADER: use the helper to print exactly what you wanted
+  -- Examples:
+  --   PUT3('|   ', 'My Title', '   |');         -- prints the three parts concatenated
+  --   PRINT_CENTERED_HEADER(v_title);           -- prints the consistent centered boxed header
+  --------------------------------------------------------------------------
+  -- I call PRINT_CENTERED_HEADER so header is consistent with the rest of the report.
+  PRINT_CENTERED_HEADER(v_title);
+
+  --------------------------------------------------------------------------
+  -- (the rest of your report is unchanged — totals init, rows, summary)
+  --------------------------------------------------------------------------
+  -- initialize monthly totals
+  FOR i IN 1..6 LOOP
+    month_total_pay(i) := 0;
+    month_total_late(i) := 0;
+  END LOOP;
+
+  -- rows: per shop, accumulating month_total_* arrays
+  FOR r_shop IN c_shops LOOP
+    v_shop := r_shop.ShopId;
+    v_total_pay := 0;
+    v_total_late := 0;
+    FOR i IN 1..6 LOOP month_late_counts(i) := 0; END LOOP;
+
+    FOR i IN 1..6 LOOP
+      v_month_str := LPAD(i,2,'0');
+      OPEN c_rows(v_shop, v_month_str);
+      LOOP
+        FETCH c_rows INTO v_col_date;
+        EXIT WHEN c_rows%NOTFOUND;
+        v_total_pay := v_total_pay + 1;
+        month_total_pay(i) := month_total_pay(i) + 1;
+        IF TO_NUMBER(TO_CHAR(NVL(v_col_date, SYSDATE),'DD')) > 7 THEN
+          month_late_counts(i) := month_late_counts(i) + 1;
+          v_total_late := v_total_late + 1;
+          month_total_late(i) := month_total_late(i) + 1;
+        END IF;
+      END LOOP;
+      CLOSE c_rows;
+    END LOOP;
+
+    IF v_total_pay > 0 THEN v_pct := ROUND(100 * v_total_late / v_total_pay, 2); ELSE v_pct := 0; END IF;
+
+    -- print the shop row (keeps original ' | ' separators)
+    DECLARE
+      line VARCHAR2(4000);
+      j PLS_INTEGER;
+    BEGIN
+      line := RPAD(v_shop,12) || ' | ';
+      FOR j IN 1..6 LOOP
+        line := line || RPAD(TO_CHAR(NVL(month_late_counts(j),0)), v_col_width) || ' | ';
+      END LOOP;
+      line := line || RPAD(TO_CHAR(v_total_late),10) || ' | ' || LPAD(TO_CHAR(v_pct) || '%',8);
+      -- pad/truncate to same width used by PRINT_CENTERED_HEADER
+      -- compute same width here to align lines
+      DECLARE
+        l_hdr_len PLS_INTEGER := GREATEST(
+          LENGTH(
+            RPAD('ShopId',12) || ' | ' ||
+            RPAD(month_names(1), v_col_width) || ' | ' ||
+            RPAD(month_names(2), v_col_width) || ' | ' ||
+            RPAD(month_names(3), v_col_width) || ' | ' ||
+            RPAD(month_names(4), v_col_width) || ' | ' ||
+            RPAD(month_names(5), v_col_width) || ' | ' ||
+            RPAD(month_names(6), v_col_width) || ' | ' ||
+            RPAD('TotalLate',10) || ' | ' || RPAD('LatePct',8)
+          ),
+          LENGTH(v_title)
+        );
+      BEGIN
+        IF LENGTH(line) < l_hdr_len THEN
+          line := RPAD(line, l_hdr_len);
+        ELSIF LENGTH(line) > l_hdr_len THEN
+          line := SUBSTR(line,1,l_hdr_len);
+        END IF;
+        DBMS_OUTPUT.PUT_LINE('|' || line || '|');
+      END;
+    END;
+  END LOOP;
+
+  -- finish main pivot box bottom border (recompute width same as above)
+  DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', GREATEST(
+    LENGTH(
+      RPAD('ShopId',12) || ' | ' ||
+      RPAD(month_names(1), v_col_width) || ' | ' ||
+      RPAD(month_names(2), v_col_width) || ' | ' ||
+      RPAD(month_names(3), v_col_width) || ' | ' ||
+      RPAD(month_names(4), v_col_width) || ' | ' ||
+      RPAD(month_names(5), v_col_width) || ' | ' ||
+      RPAD(month_names(6), v_col_width) || ' | ' ||
+      RPAD('TotalLate',10) || ' | ' || RPAD('LatePct',8)
+    ),
+    LENGTH(v_title)
+  ), '-') || '+');
+
+  -- ---------------------------
+  -- Now build and print the Overall Summary box (unchanged)
+  -- ---------------------------
+  build_summary_borders();
+
+  DBMS_OUTPUT.PUT_LINE(' '); -- blank line between boxes
+  DBMS_OUTPUT.PUT_LINE(s_border_top);
+  DBMS_OUTPUT.PUT_LINE('|' || '           Overall Late Summary (Jan - Jun)'|| '      |');
+  DBMS_OUTPUT.PUT_LINE(s_border_sep);
+  DBMS_OUTPUT.PUT_LINE('|' || s_hdr || '|');
+  DBMS_OUTPUT.PUT_LINE(s_border_sep);
+
+  -- print one row per month with Payments, LateCount, LatePct
+  DECLARE
+    m_pay PLS_INTEGER;
+    m_late PLS_INTEGER;
+    m_pct NUMBER;
+    row_text VARCHAR2(4000);
+  BEGIN
+    FOR j IN 1..6 LOOP
+      m_pay := NVL(month_total_pay(j),0);
+      m_late := NVL(month_total_late(j),0);
+      IF m_pay > 0 THEN m_pct := ROUND(100 * m_late / m_pay, 2); ELSE m_pct := 0; END IF;
+      row_text := RPAD(month_names(j),12) || ' | ' ||
+                  RPAD(TO_CHAR(m_pay),10) || ' | ' ||
+                  RPAD(TO_CHAR(m_late),10) || ' | ' ||
+                  LPAD(TO_CHAR(m_pct) || '%',8);
+      DBMS_OUTPUT.PUT_LINE('|' || RPAD(row_text, s_inner_len) || '|');
+    END LOOP;
+
+    -- totals row
+    DECLARE
+      total_pay PLS_INTEGER := 0;
+      total_late PLS_INTEGER := 0;
+      total_pct NUMBER;
+      tot_text VARCHAR2(4000);
+    BEGIN
+      FOR k IN 1..6 LOOP
+        total_pay := total_pay + NVL(month_total_pay(k),0);
+        total_late := total_late + NVL(month_total_late(k),0);
+      END LOOP;
+      IF total_pay > 0 THEN total_pct := ROUND(100 * total_late / total_pay, 2); ELSE total_pct := 0; END IF;
+      tot_text := RPAD('TOTAL',12) || ' | ' ||
+                  RPAD(TO_CHAR(total_pay),10) || ' | ' ||
+                  RPAD(TO_CHAR(total_late),10) || ' | ' ||
+                  LPAD(TO_CHAR(total_pct) || '%',8);
+      DBMS_OUTPUT.PUT_LINE(s_border_sep);
+      DBMS_OUTPUT.PUT_LINE('|' || RPAD(tot_text, s_inner_len) || '|');
+    END;
+  END;
+
+  DBMS_OUTPUT.PUT_LINE(s_border_bot);
+  DBMS_OUTPUT.PUT_LINE('Report completed.');
+
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR generating report with summary: ' || SQLCODE || ' - ' || SUBSTR(SQLERRM,1,200));
+    RAISE;
+END;
+/

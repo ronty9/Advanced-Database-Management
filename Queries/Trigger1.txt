@@ -1,0 +1,214 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 400
+SET PAGESIZE 400
+
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_driverlist_ins_audit';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_driverlist_upd_audit';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_driverlist_del_audit';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TABLE DriverListAudit CASCADE CONSTRAINTS';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP SEQUENCE driverlist_audit_seq';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt
+    FROM USER_OBJECTS
+   WHERE OBJECT_TYPE = 'TABLE'
+     AND OBJECT_NAME = 'DRIVERLISTAUDIT';
+
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE q'[ 
+      CREATE TABLE DriverListAudit (
+        AuditID       VARCHAR2(10) PRIMARY KEY,
+        DriverID      VARCHAR2(14),
+        ScheduleID    VARCHAR2(14),
+        OldJobStatus  VARCHAR2(20),
+        NewJobStatus  VARCHAR2(20),
+        ActionType    VARCHAR2(10),
+        ChangedBy     VARCHAR2(30),
+        ChangeTS      VARCHAR2(16)
+      )
+    ]';
+    DBMS_OUTPUT.PUT_LINE('Created table DRIVERLISTAUDIT');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Table DRIVERLISTAUDIT already exists');
+  END IF;
+END;
+/
+COMMIT;
+
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  -- ChangeTS (formatted YYYY-MM-DD HH24:MI)
+  SELECT COUNT(*) INTO v_cnt FROM USER_TAB_COLS
+   WHERE TABLE_NAME='DRIVERLISTAUDIT' AND COLUMN_NAME='CHANGETS';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'ALTER TABLE DriverListAudit ADD (ChangeTS VARCHAR2(16))';
+    DBMS_OUTPUT.PUT_LINE('Added column ChangeTS');
+  END IF;
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.PUT_LINE('Column-check error: ' || SQLCODE || ' - ' || SUBSTR(SQLERRM,1,200));
+END;
+/
+COMMIT;
+
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt
+    FROM USER_OBJECTS
+   WHERE OBJECT_TYPE = 'SEQUENCE'
+     AND OBJECT_NAME = 'DRIVERLIST_AUDIT_SEQ';
+
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'CREATE SEQUENCE driverlist_audit_seq START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE';
+    DBMS_OUTPUT.PUT_LINE('Created sequence DRIVERLIST_AUDIT_SEQ');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Sequence DRIVERLIST_AUDIT_SEQ already exists');
+  END IF;
+END;
+/
+COMMIT;
+
+CREATE OR REPLACE VIEW DRIVERLISTAUDIT_V AS
+SELECT
+  AuditID,
+  SUBSTR(DriverID,     1,  8)  AS DriverID,
+  SUBSTR(ScheduleID,   1, 10)  AS ScheduleID,
+  SUBSTR(OldJobStatus, 1, 18)  AS OldJobStatus,
+  SUBSTR(NewJobStatus, 1, 18)  AS NewJobStatus,
+  SUBSTR(ActionType,   1,  8)  AS ActionType,
+  SUBSTR(ChangedBy,    1, 12)  AS ChangedBy,
+  ChangeTS
+FROM DriverListAudit;
+/
+
+-- AFTER INSERT
+CREATE OR REPLACE TRIGGER trg_driverlist_ins_audit
+AFTER INSERT ON DriverList
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+  v_cts      VARCHAR2(16);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(driverlist_audit_seq.NEXTVAL,5,'0');
+  v_user := USER;
+  v_cts := TO_CHAR(SYSTIMESTAMP,'YYYY-MM-DD HH24:MI');
+
+  INSERT INTO DriverListAudit (
+    AuditID, DriverID, ScheduleID, OldJobStatus, NewJobStatus,
+    ActionType, ChangedBy, ChangeTS
+  ) VALUES (
+    v_audit_id,
+    :NEW.DriverID,
+    :NEW.ScheduleID,
+    NULL,
+    :NEW.JobStatus,
+    'INSERT',
+    v_user,
+    v_cts
+  );
+EXCEPTION WHEN OTHERS THEN
+  -- don't abort user's DML; log for debugging
+  DBMS_OUTPUT.PUT_LINE('AUDIT INSERT ERROR: ' || SQLCODE || ' - ' || SUBSTR(SQLERRM,1,200));
+  NULL;
+END;
+/
+-- AFTER UPDATE
+CREATE OR REPLACE TRIGGER trg_driverlist_upd_audit
+AFTER UPDATE ON DriverList
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+  v_cts      VARCHAR2(16);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(driverlist_audit_seq.NEXTVAL,5,'0');
+  v_user := USER;
+  v_cts := TO_CHAR(SYSTIMESTAMP,'YYYY-MM-DD HH24:MI');
+
+  INSERT INTO DriverListAudit (
+    AuditID, DriverID, ScheduleID, OldJobStatus, NewJobStatus,
+    ActionType, ChangedBy, ChangeTS
+  ) VALUES (
+    v_audit_id,
+    NVL(:NEW.DriverID, :OLD.DriverID),
+    NVL(:NEW.ScheduleID, :OLD.ScheduleID),
+    :OLD.JobStatus,
+    :NEW.JobStatus,
+    'UPDATE',
+    v_user,
+    v_cts
+  );
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.PUT_LINE('AUDIT UPDATE ERROR: ' || SQLCODE || ' - ' || SUBSTR(SQLERRM,1,200));
+  NULL;
+END;
+/
+-- AFTER DELETE
+CREATE OR REPLACE TRIGGER trg_driverlist_del_audit
+AFTER DELETE ON DriverList
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+  v_cts      VARCHAR2(16);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(driverlist_audit_seq.NEXTVAL,5,'0');
+  v_user := USER;
+  v_cts := TO_CHAR(SYSTIMESTAMP,'YYYY-MM-DD HH24:MI');
+
+  INSERT INTO DriverListAudit (
+    AuditID, DriverID, ScheduleID, OldJobStatus, NewJobStatus,
+    ActionType, ChangedBy, ChangeTS
+  ) VALUES (
+    v_audit_id,
+    :OLD.DriverID,
+    :OLD.ScheduleID,
+    :OLD.JobStatus,
+    NULL,
+    'DELETE',
+    v_user,
+    v_cts
+  );
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.PUT_LINE('AUDIT DELETE ERROR: ' || SQLCODE || ' - ' || SUBSTR(SQLERRM,1,200));
+  NULL;
+END;
+/
+
+-- Example Test
+
+-- INSERT INTO DriverList(DriverID, ScheduleID, JobStatus) VALUES ('DV0028','SH0037','Co-Driver');
+
+-- UPDATE (UPDATE trigger)
+UPDATE DriverList
+SET JobStatus = 'Primary'
+WHERE DriverId = 'DV0028' AND ScheduleID = 'SH0037';
+
+-- DELETE (DELETE trigger)
+DELETE FROM DriverList WHERE DriverId = 'DV0028' AND ScheduleID = 'SH0037';
+
+-- SELECT * FROM DriverListAudit;

@@ -1,0 +1,234 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 140
+SET PAGESIZE 120
+SET DEFINE OFF;
+/
+CREATE OR REPLACE PROCEDURE generate_service_type_report(
+  p_service_type_id IN VARCHAR2 DEFAULT NULL
+) IS
+  -- variables (typed against real table columns)
+  v_type_id        ServiceType.ServiceTypeId%TYPE;
+  v_type_name      ServiceType.ServiceType%TYPE;
+  v_service_company ServiceType.ServiceCompany%TYPE;
+  v_estimate_time  ServiceType.EstimateTime%TYPE;
+
+  v_bus_id         Service.BusId%TYPE;
+  v_service_date   Service.ServiceDate%TYPE;
+  v_service_time   Service.ServiceTime%TYPE;
+  v_service_amount Service.ServiceAmount%TYPE;
+  v_service_status Service.ServiceStatus%TYPE;
+  v_license_plate  Bus.LicensePlate%TYPE;
+  v_bus_type       Bus.BusType%TYPE;
+
+  -- counters / totals
+  v_total_types       NUMBER := 0;
+  v_total_services    NUMBER := 0;
+  v_total_amount      NUMBER := 0;
+
+  -- formatting
+  v_width      CONSTANT PLS_INTEGER := 140;                 -- must match SET LINESIZE
+  v_inner_w    PLS_INTEGER := v_width - 2;
+  v_top_border VARCHAR2(400) := '+' || RPAD('-', v_inner_w, '-') || '+';
+  v_sep_border VARCHAR2(400) := '|' || RPAD('-', v_inner_w, '-') || '|';
+  v_empty_row  VARCHAR2(400) := '|' || RPAD(' ', v_inner_w, ' ') || '|';
+
+  -- title strings
+  v_title      VARCHAR2(200) := 'BUS STATION - SERVICE TYPE USAGE REPORT';
+  v_sub_title  VARCHAR2(200);
+
+  -- temporary formatting helpers
+  v_tmp_line   VARCHAR2(400);
+  v_col_line   VARCHAR2(400);
+
+  -- custom exceptions
+  e_invalid_type EXCEPTION;
+
+  -- PRAGMA for known oracle error when opening cursor already open (optional)
+  e_cursor_already_open EXCEPTION;
+  PRAGMA EXCEPTION_INIT(e_cursor_already_open, -6511);
+
+  -- Outer cursor: service types (optionally filtered by param)
+  CURSOR c_types IS
+    SELECT ServiceTypeId, ServiceType, ServiceCompany, EstimateTime
+    FROM ServiceType
+    WHERE (p_service_type_id IS NULL OR ServiceTypeId = p_service_type_id)
+    ORDER BY ServiceType;
+
+  -- Inner cursor: services for a specific type (joins Bus for extra info)
+  CURSOR c_services(p_type_id IN Service.ServiceTypeId%TYPE) IS
+    SELECT s.BusId, s.ServiceDate, s.ServiceTime, s.ServiceAmount, s.ServiceStatus,
+           b.LicensePlate, b.BusType
+    FROM Service s
+    LEFT JOIN Bus b ON s.BusId = b.BusId
+    WHERE s.ServiceTypeId = p_type_id
+    ORDER BY s.ServiceDate, s.BusId;
+
+  -- record variables
+  rec_type    c_types%ROWTYPE;
+  rec_service c_services%ROWTYPE;
+
+  -- temporary totals
+  v_count_services_per_type NUMBER;
+BEGIN
+  ----------------------------------------------------------------
+  -- HEADER (boxed)
+  ----------------------------------------------------------------
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  -- centered title inside box
+  v_tmp_line := '|' ||
+                RPAD(' ', FLOOR((v_inner_w - LENGTH(v_title))/2)) ||
+                v_title ||
+                RPAD(' ', GREATEST(v_inner_w - FLOOR((v_inner_w - LENGTH(v_title))/2) - LENGTH(v_title),0)) ||
+                '|';
+  DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  v_sub_title := 'Report Date : ' || TO_CHAR(SYSDATE, 'DD-MON-YYYY');
+  v_tmp_line := '|' || RPAD(v_sub_title, v_inner_w) || '|';
+  DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+
+  IF p_service_type_id IS NOT NULL THEN
+    v_sub_title := 'Report for ServiceTypeId : ' || p_service_type_id;
+  ELSE
+    v_sub_title := 'Report for : ALL SERVICE TYPES';
+  END IF;
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD(v_sub_title, v_inner_w) || '|');
+
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+  DBMS_OUTPUT.PUT_LINE(CHR(10));
+
+  -- validate provided service type (if parameter supplied)
+  IF p_service_type_id IS NOT NULL THEN
+    DECLARE
+      v_exists NUMBER;
+    BEGIN
+      SELECT COUNT(*) INTO v_exists FROM ServiceType WHERE ServiceTypeId = p_service_type_id;
+      IF v_exists = 0 THEN
+        RAISE e_invalid_type;
+      END IF;
+    END;
+  END IF;
+
+  ----------------------------------------------------------------
+  -- BODY: iterate service types
+  ----------------------------------------------------------------
+  OPEN c_types;
+  LOOP
+    FETCH c_types INTO rec_type;
+    EXIT WHEN c_types%NOTFOUND;
+    v_total_types := v_total_types + 1;
+
+    -- section header box for this type
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+
+    -- left aligned type & id
+    v_tmp_line := '|' || RPAD('Service Type : ' || NVL(rec_type.ServiceType,'-') || '   (ID: ' || NVL(rec_type.ServiceTypeId,'-') || ')', v_inner_w) || '|';
+    DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+
+    -- provider & estimate
+    v_tmp_line := '|' || RPAD('Provider     : ' || NVL(rec_type.ServiceCompany,'-') || '   Estimate Time: ' || NVL(rec_type.EstimateTime,'-'), v_inner_w) || '|';
+    DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+
+    -- column headings inside a subtitled box
+    v_col_line := '|' ||
+                  RPAD('BusID',8) || ' ' ||
+                  RPAD('LicensePlate',14) || ' ' ||
+                  RPAD('BusType',12) || ' ' ||
+                  RPAD('ServiceDate',12) || ' ' ||
+                  RPAD('ServiceTime',8) || ' ' ||
+                  RPAD('Amount',12) || ' ' ||
+                  RPAD('Status',18);
+    -- make sure the row is exactly inner width
+    IF LENGTH(v_col_line) - 1 < v_inner_w THEN
+      v_col_line := v_col_line || RPAD(' ', v_inner_w - (LENGTH(v_col_line) - 1)) || '|';
+    ELSE
+      v_col_line := SUBSTR(v_col_line, 1, v_inner_w) || '|';
+    END IF;
+
+    DBMS_OUTPUT.PUT_LINE(v_col_line);
+
+    -- dashed underline
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('-', v_inner_w) || '|');
+
+    -- initialize per-type counters
+    v_count_services_per_type := 0;
+
+    -- fetch inner cursor records
+    OPEN c_services(rec_type.ServiceTypeId);
+    LOOP
+      FETCH c_services INTO rec_service;
+      EXIT WHEN c_services%NOTFOUND;
+
+      v_count_services_per_type := v_count_services_per_type + 1;
+      v_total_services := v_total_services + 1;
+      v_total_amount := NVL(v_total_amount,0) + NVL(rec_service.ServiceAmount, 0);
+
+      -- build data row with fixed columns and pad to fit inner width
+      v_tmp_line := '|' ||
+                    RPAD(NVL(rec_service.BusId,'-'),8) || ' ' ||
+                    RPAD(NVL(rec_service.LicensePlate,'-'),14) || ' ' ||
+                    RPAD(NVL(rec_service.BusType,'-'),12) || ' ' ||
+                    RPAD(NVL(TO_CHAR(rec_service.ServiceDate,'DD-MON-YYYY'),'-'),12) || ' ' ||
+                    RPAD(NVL(rec_service.ServiceTime,'-'),8) || ' ' ||
+                    RPAD(NVL(TO_CHAR(rec_service.ServiceAmount,'FM999,990.00'),'-'),12) || ' ' ||
+                    RPAD(NVL(rec_service.ServiceStatus,'-'),18);
+
+      -- ensure exact width and trailing pipe
+      IF LENGTH(v_tmp_line) - 1 < v_inner_w THEN
+        v_tmp_line := v_tmp_line || RPAD(' ', v_inner_w - (LENGTH(v_tmp_line) - 1)) || '|';
+      ELSE
+        v_tmp_line := SUBSTR(v_tmp_line, 1, v_inner_w) || '|';
+      END IF;
+
+      DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+    END LOOP;
+    CLOSE c_services;
+
+    -- per-type footer
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total services for this type: ' || v_count_services_per_type, v_inner_w) || '|');
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+    DBMS_OUTPUT.PUT_LINE(CHR(10));
+  END LOOP;
+  CLOSE c_types;
+
+  ----------------------------------------------------------------
+  -- SUMMARY box
+  ----------------------------------------------------------------
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('SUMMARY STATISTICS', v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE(v_sep_border);
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total Service Types Reported : ' || v_total_types, v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total Service Jobs           : ' || v_total_services, v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total Service Cost (RM)      : ' || TO_CHAR(NVL(v_total_amount,0),'FM999,999,990.00'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  -- nice end marker
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Report generated : ' || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+EXCEPTION
+  WHEN e_invalid_type THEN
+    RAISE_APPLICATION_ERROR(-20010, 'ServiceTypeId ' || p_service_type_id || ' does not exist.');
+  WHEN e_cursor_already_open THEN
+    DBMS_OUTPUT.PUT_LINE('Error: Attempted to open a cursor that was already open.');
+    BEGIN IF c_types%ISOPEN THEN CLOSE c_types; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN IF c_services%ISOPEN THEN CLOSE c_services; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE;
+  WHEN NO_DATA_FOUND THEN
+    DBMS_OUTPUT.PUT_LINE('No data found while generating report.');
+    BEGIN IF c_types%ISOPEN THEN CLOSE c_types; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN IF c_services%ISOPEN THEN CLOSE c_services; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('Unhandled error: ' || SQLCODE || ' - ' || SQLERRM);
+    BEGIN IF c_types%ISOPEN THEN CLOSE c_types; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN IF c_services%ISOPEN THEN CLOSE c_services; END IF; EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE;
+END generate_service_type_report;
+/
+
+EXEC generate_service_type_report;

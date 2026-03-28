@@ -1,0 +1,196 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 200
+SET PAGESIZE 200
+
+
+CREATE OR REPLACE PROCEDURE PROC_CREATE_REQUEST_INSERT(
+  p_requestid      IN VARCHAR2 DEFAULT NULL,
+  p_reporter_type  IN VARCHAR2,               
+  p_reporter_id    IN VARCHAR2,              
+  p_request_type   IN VARCHAR2,
+  p_request_detail IN VARCHAR2,
+  p_request_date   IN DATE DEFAULT SYSDATE
+) IS
+  /* ----- exceptions mapped to numeric codes ----- */
+  ex_reporter_type_missing  EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_reporter_type_missing, -20001);
+
+  ex_reporter_id_missing    EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_reporter_id_missing, -20002);
+
+  ex_member_notfound        EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_member_notfound, -20003);
+
+  ex_staff_notfound         EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_staff_notfound, -20004);
+
+  ex_invalid_reporter_type  EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_invalid_reporter_type, -20005);
+
+  ex_reqid_exists           EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_reqid_exists, -20010);
+
+  ex_unique_violation       EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_unique_violation, -00001);
+
+  ex_general                EXCEPTION;
+  PRAGMA EXCEPTION_INIT(ex_general, -20050);
+
+  /* ----- row variables using %ROWTYPE ----- */
+  v_member_rec  Member%ROWTYPE;
+  v_staff_rec   Staff%ROWTYPE;
+  v_req_rec     Request%ROWTYPE;
+
+  /* scalars */
+  v_reqnum         NUMBER;
+  v_exists         NUMBER;
+  v_reporter_name  VARCHAR2(200);
+
+  FUNCTION center_txt(p_text VARCHAR2, p_width PLS_INTEGER) RETURN VARCHAR2 IS
+    v_len PLS_INTEGER := NVL(LENGTH(TRIM(p_text)),0);
+    v_left PLS_INTEGER := GREATEST(0, FLOOR((p_width - v_len)/2));
+  BEGIN
+    RETURN RPAD(' ', v_left) || TRIM(p_text);
+  END;
+
+BEGIN
+  -- validations
+  IF p_reporter_type IS NULL OR TRIM(p_reporter_type) = '' THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR: Reporter type must be provided (Member or Staff).');
+    RAISE ex_reporter_type_missing;
+  END IF;
+
+  IF p_reporter_id IS NULL OR TRIM(p_reporter_id) = '' THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR: Reporter id must be provided.');
+    RAISE ex_reporter_id_missing;
+  END IF;
+
+  -- RequestId: use supplied or generate
+  IF p_requestid IS NOT NULL THEN
+    SELECT COUNT(*) INTO v_exists FROM Request WHERE RequestId = p_requestid;
+    IF v_exists > 0 THEN
+      DBMS_OUTPUT.PUT_LINE('ERROR: RequestId '||p_requestid||' already exists.');
+      RAISE ex_reqid_exists;
+    END IF;
+    v_req_rec.RequestId := p_requestid;
+  ELSE
+    SELECT NVL(MAX(TO_NUMBER(REGEXP_REPLACE(RequestId,'[^0-9]',''))),0) + 1
+      INTO v_reqnum FROM Request;
+    v_req_rec.RequestId := 'RQ' || LPAD(TO_CHAR(v_reqnum),6,'0');
+  END IF;
+
+  -- validate reporter and populate row variables
+  IF LOWER(TRIM(p_reporter_type)) = 'member' THEN
+    BEGIN
+      SELECT * INTO v_member_rec FROM Member WHERE MemberId = p_reporter_id;
+      v_reporter_name := TRIM(NVL(v_member_rec.FirstName,'') || ' ' || NVL(v_member_rec.LastName,''));
+      v_req_rec.MemberId := p_reporter_id;
+      v_req_rec.StaffId := NULL;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        DBMS_OUTPUT.PUT_LINE('ERROR: Member '||p_reporter_id||' not found.');
+        RAISE ex_member_notfound;
+    END;
+  ELSIF LOWER(TRIM(p_reporter_type)) = 'staff' THEN
+    BEGIN
+      SELECT * INTO v_staff_rec FROM Staff WHERE StaffId = p_reporter_id;
+      v_reporter_name := TRIM(NVL(v_staff_rec.StaffFirstName,'') || ' ' || NVL(v_staff_rec.StaffLastName,''));
+      v_req_rec.StaffId := p_reporter_id;
+      v_req_rec.MemberId := NULL;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        DBMS_OUTPUT.PUT_LINE('ERROR: Staff '||p_reporter_id||' not found.');
+        RAISE ex_staff_notfound;
+    END;
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('ERROR: Invalid reporter type. Use ''Member'' or ''Staff''.');
+    RAISE ex_invalid_reporter_type;
+  END IF;
+
+  -- fill and insert request
+  v_req_rec.RequestType   := p_request_type;
+  v_req_rec.RequestDetail := p_request_detail;
+  v_req_rec.RequestDate   := TRUNC(NVL(p_request_date,SYSDATE));
+
+  INSERT INTO Request(RequestId, RequestType, RequestDetail, RequestDate, StaffId, MemberId)
+  VALUES (
+    v_req_rec.RequestId,
+    v_req_rec.RequestType,
+    v_req_rec.RequestDetail,
+    v_req_rec.RequestDate,
+    v_req_rec.StaffId,
+    v_req_rec.MemberId
+  );
+
+  COMMIT;
+
+  -- Pretty boxed confirmation output
+  DECLARE
+    c_w CONSTANT PLS_INTEGER := 80;
+    lbl_w CONSTANT PLS_INTEGER := 20;
+    sep_line VARCHAR2(200) := RPAD('*', c_w, '*');
+    FUNCTION pad_lbl(p VARCHAR2) RETURN VARCHAR2 IS
+    BEGIN
+      RETURN RPAD('> '||p, lbl_w);
+    END;
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE(sep_line);
+    DBMS_OUTPUT.PUT_LINE('BEGIN: Add New Request Record');
+    DBMS_OUTPUT.PUT_LINE(sep_line);
+    DBMS_OUTPUT.PUT_LINE('Successfully inserted request record:');
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Request ID')     || ' : ' || v_req_rec.RequestId);
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Reporter Type')  || ' : ' || p_reporter_type);
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Reporter ID')    || ' : ' || p_reporter_id ||
+                         CASE WHEN NVL(v_reporter_name,'')<>'' THEN ' - '||v_reporter_name ELSE '' END);
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Request Type')   || ' : ' || p_request_type);
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Detail')         || ' : ' || p_request_detail);
+    DBMS_OUTPUT.PUT_LINE(pad_lbl('Request Date')   || ' : ' || TO_CHAR(v_req_rec.RequestDate,'DD/MM/YYYY'));
+    DBMS_OUTPUT.PUT_LINE(sep_line);
+  END;
+
+EXCEPTION
+  WHEN ex_reporter_type_missing THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: reporter type missing (code -20001).');
+    RAISE;
+  WHEN ex_reporter_id_missing THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: reporter id missing (code -20002).');
+    RAISE;
+  WHEN ex_member_notfound THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: member not found (code -20003).');
+    RAISE;
+  WHEN ex_staff_notfound THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: staff not found (code -20004).');
+    RAISE;
+  WHEN ex_invalid_reporter_type THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: invalid reporter type (code -20005).');
+    RAISE;
+  WHEN ex_reqid_exists THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: request id already exists (code -20010).');
+    RAISE;
+  WHEN ex_unique_violation THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: unique constraint violated (ORA-00001).');
+    RAISE;
+  WHEN ex_general THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('EXCEPTION: general application error (code -20050). SQLERRM='||SQLERRM);
+    RAISE;
+  WHEN OTHERS THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('UNHANDLED ERROR: '||SQLERRM);
+    RAISE;
+END PROC_CREATE_REQUEST_INSERT;
+/
+
+
+EXEC PROC_CREATE_REQUEST_INSERT('RQ0081', 'Member', 'MB0019', 'Electrical socket issue', 'First Floor Zone A', SYSDATE);
+
+-- EXEC PROC_CREATE_REQUEST_INSERT('RQ0082', 'Member', 'MB9999', 'Electrical', 'Detail', SYSDATE);
+-- EXEC PROC_CREATE_REQUEST_INSERT('RQ0082', 'Visitor', 'MB0019', 'Type', 'Detail', SYSDATE);
+

@@ -1,0 +1,97 @@
+SET LINESIZE 200
+SET PAGESIZE 200
+
+-- Change TOPN here if you want a different number
+DEFINE TOPN = 30
+
+CLEAR BREAKS
+CLEAR COLUMNS
+CLEAR COMPUTE
+
+-- Create helpful indexes
+BEGIN
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_RESERVATION_MEMBER ON Reservation(MemberId)';
+  EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_RESERVATION_DATE ON Reservation(ReservationDate)';
+  EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_RESDETAIL_RESID ON ReservationDetail(ReservationId)';
+  EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_PAYMENT_RESID ON Payment(ReservationId)';
+  EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+END;
+/
+
+-- Drop view if exists
+BEGIN
+  EXECUTE IMMEDIATE 'DROP VIEW V_MEMBER_RESERVATION_STATS';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+-- Create the view (corrected TRIM/NVL syntax)
+CREATE OR REPLACE VIEW V_MEMBER_RESERVATION_STATS AS
+SELECT
+  m.MemberId,
+  TRIM(m.FirstName || ' ' || NVL(m.LastName,'')) AS MemberName,
+  m.PhoneNo,
+  m.Email,
+  m.JoinedDate,
+  COUNT(DISTINCT r.ReservationId)            AS ReservationCount,
+  COUNT(rd.TicketId)                         AS TicketCount,
+  MAX(r.ReservationDate)                     AS LastReservation_raw,
+  NVL(SUM(p.PaymentAmount),0)                AS TotalPaid
+FROM Member m
+LEFT JOIN Reservation r      ON r.MemberId = m.MemberId
+LEFT JOIN ReservationDetail rd ON rd.ReservationId = r.ReservationId
+LEFT JOIN Payment p          ON p.ReservationId = r.ReservationId
+GROUP BY m.MemberId,
+         TRIM(m.FirstName || ' ' || NVL(m.LastName,'')),
+         m.PhoneNo,
+         m.Email,
+         m.JoinedDate;
+/
+
+-- formatting for report
+COLUMN RankNo         FORMAT 999   HEADING 'Rank'
+COLUMN MemberID       FORMAT A10  HEADING 'Member ID'
+COLUMN MemberName     FORMAT A35  HEADING 'Member Name'
+COLUMN PhoneNo        FORMAT A16  HEADING 'Phone'
+COLUMN Email          FORMAT A32  HEADING 'Email'
+COLUMN JoinedDate     FORMAT A12  HEADING 'Joined'
+COLUMN ReservationCount FORMAT 9999 HEADING 'Resv'
+COLUMN TicketCount    FORMAT 9999 HEADING 'Tickets'
+COLUMN LastReservation FORMAT A12  HEADING 'Last Resv'
+COLUMN TotalPaid      FORMAT 999,999.99 HEADING 'Total Paid (RM)'
+
+TTITLE LEFT '== Top &TOPN Members by Reservations ==' SKIP 1
+
+WITH ranked AS (
+  SELECT
+    ms.*,
+    ROW_NUMBER() OVER (ORDER BY ms.ReservationCount DESC, ms.TicketCount DESC, ms.MemberName) AS rn
+  FROM V_MEMBER_RESERVATION_STATS ms
+)
+SELECT
+  rn AS RankNo,
+  MemberId AS MemberID,
+  MemberName,
+  PhoneNo,
+  Email,
+  TO_CHAR(JoinedDate,'DD/MM/YYYY') AS JoinedDate,
+  ReservationCount,
+  TicketCount,
+  TO_CHAR(LastReservation_raw,'DD/MM/YYYY') AS LastReservation,
+  TotalPaid
+FROM ranked
+WHERE rn <= 30
+ORDER BY ReservationCount DESC, TicketCount DESC, MemberName;
+
+TTITLE OFF

@@ -1,0 +1,116 @@
+SET LINESIZE 220
+SET PAGESIZE 200
+SET SERVEROUTPUT ON;
+
+-- ---------------------------
+-- Helper: generate new ServiceTypeId (STnnnn)
+-- ---------------------------
+CREATE OR REPLACE FUNCTION FN_GENERATE_SERVICETYPE_ID
+  RETURN VARCHAR2
+IS
+  v_id_number NUMBER;
+  v_new_id    VARCHAR2(20);
+BEGIN
+  /*
+    Finds the numeric suffix of the maximum existing ServiceTypeId of form 'ST' || nnnn
+    and returns the next id in form ST0001, ST0002, ...
+    NOTE: simple approach using MAX; for heavy concurrency consider sequence-based scheme.
+  */
+  SELECT NVL(MAX(TO_NUMBER(SUBSTR(ServiceTypeId, 3))), 0) + 1
+    INTO v_id_number
+    FROM ServiceType;
+
+  v_new_id := 'ST' || LPAD(v_id_number, 4, '0');
+  RETURN v_new_id;
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    RETURN 'ST0001';
+  WHEN OTHERS THEN
+    -- re-raise with a clearer message
+    RAISE_APPLICATION_ERROR(-20050, 'FN_GENERATE_SERVICETYPE_ID failed: ' || SQLERRM);
+END FN_GENERATE_SERVICETYPE_ID;
+/
+
+-- ---------------------------
+-- Procedure: add service type (original, now uses FN_GENERATE_SERVICETYPE_ID)
+-- ---------------------------
+CREATE OR REPLACE PROCEDURE PROC_ADD_SERVICE_TYPE (
+  p_type_name   IN ServiceType.ServiceType%TYPE,
+  p_company     IN ServiceType.ServiceCompany%TYPE,
+  p_desc        IN ServiceType.ServiceTypeDesc%TYPE,
+  p_estimate    IN ServiceType.EstimateTime%TYPE
+)
+AS
+  v_new_id     ServiceType.ServiceTypeId%TYPE;
+  v_id_number  NUMBER;
+  v_exists     NUMBER := 0;
+  stars CONSTANT VARCHAR2(100) := RPAD('*', 70, '*');
+BEGIN
+  DBMS_OUTPUT.PUT_LINE(stars);
+  DBMS_OUTPUT.PUT_LINE('BEGIN: Insert New Service Type');
+  DBMS_OUTPUT.PUT_LINE(stars);
+
+  --  Validate inputs
+  IF p_type_name IS NULL OR TRIM(p_type_name) = '' THEN
+    RAISE_APPLICATION_ERROR(-20101, 'Service Type Name is required.');
+  END IF;
+
+  IF p_company IS NULL OR TRIM(p_company) = '' THEN
+    RAISE_APPLICATION_ERROR(-20102, 'Service Company is required.');
+  END IF;
+
+  IF p_desc IS NULL OR TRIM(p_desc) = '' THEN
+    RAISE_APPLICATION_ERROR(-20103, 'Service Description is required.');
+  END IF;
+
+  IF p_estimate IS NULL THEN
+    RAISE_APPLICATION_ERROR(-20104, 'Estimated Time is required.');
+  END IF;
+
+  --  Check for duplicate service type + company
+  SELECT COUNT(*)
+  INTO v_exists
+  FROM ServiceType
+  WHERE ServiceType = p_type_name
+    AND ServiceCompany = p_company;
+
+  IF v_exists > 0 THEN
+    RAISE_APPLICATION_ERROR(-20001, 'Error: This service type already exists for the same company.');
+  END IF;
+
+  --  Generate new ServiceTypeId (uses helper function)
+  v_new_id := FN_GENERATE_SERVICETYPE_ID;
+
+  --  Insert new service type
+  INSERT INTO ServiceType (
+    ServiceTypeId, ServiceType, ServiceCompany,
+    ServiceTypeDesc, EstimateTime
+  ) VALUES (
+    v_new_id, p_type_name, p_company,
+    p_desc, p_estimate
+  );
+
+  COMMIT;
+
+  --  Output result
+  DBMS_OUTPUT.PUT_LINE('New service type inserted successfully!');
+  DBMS_OUTPUT.PUT_LINE('-----------------------------------------------------------');
+  DBMS_OUTPUT.PUT_LINE('Service Type ID     : ' || v_new_id);
+  DBMS_OUTPUT.PUT_LINE('Service Type Name   : ' || p_type_name);
+  DBMS_OUTPUT.PUT_LINE('Service Company     : ' || p_company);
+  DBMS_OUTPUT.PUT_LINE('Service Description : ' || p_desc);
+  DBMS_OUTPUT.PUT_LINE('Estimated Time (hr) : ' || p_estimate);
+  DBMS_OUTPUT.PUT_LINE('===========================================================');
+  DBMS_OUTPUT.PUT_LINE(stars);
+
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('Insert failed: ' || SQLERRM);
+    RAISE;
+END PROC_ADD_SERVICE_TYPE;
+/
+
+-- Example calls (unchanged)
+EXEC PROC_ADD_SERVICE_TYPE('Suspension Check', 'Greyhound Lines', 'Same type and company', 2);
+EXEC PROC_ADD_SERVICE_TYPE('Suspension Check', 'Stagecoach', 'Inspection for urban buses', 1.5);

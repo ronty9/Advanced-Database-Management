@@ -1,0 +1,82 @@
+SET LINESIZE 160
+SET PAGESIZE 200
+CLEAR BREAKS
+CLEAR COMPUTES
+TTITLE OFF
+BTITLE OFF
+
+-- Create supporting indexes (safe: skip if already exists)
+BEGIN
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_SERVICE_TYPE_DATE ON Service (ServiceTypeId, ServiceDate)';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLCODE != -955 THEN RAISE; END IF; 
+  END;
+
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_SERVICE_BUSID ON Service (BusId)';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_SERVICE_STATUS_DATE ON Service (ServiceStatus, ServiceDate)';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+
+  BEGIN
+    EXECUTE IMMEDIATE 'CREATE INDEX IDX_BUS_LICENSE_PLATE ON Bus (LicensePlate)';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLCODE != -955 THEN RAISE; END IF;
+  END;
+END;
+/
+-- ---------- end index creation ----------
+
+SET HEADING ON
+SET PAGESIZE 200
+SET LINESIZE 160
+SET VERIFY OFF
+SET FEEDBACK ON
+SET TAB OFF
+SET TRIMSPOOL ON
+
+TTITLE LEFT '== Summary of Bus Service Counts and Total Costs (Completed Only) ==' SKIP 2
+
+COLUMN BusId            HEADING 'BUSID'            FORMAT A8
+COLUMN LicensePlate     HEADING 'PLATE'            FORMAT A12
+COLUMN TotalServices    HEADING 'TOTAL SERVICES'   FORMAT 9,999
+COLUMN DistinctTypes    HEADING 'SERVICE TYPES'    FORMAT 9,999
+COLUMN LastServiceDate  HEADING 'LAST DATE'        FORMAT A10
+COLUMN TotalCost        HEADING 'TOTAL COST(RM)'   FORMAT 999,999,990.00
+COLUMN CostRank         HEADING 'RANK'             FORMAT 9,999
+
+-- ---------- Reusable view (good practice for assignments) ----------
+CREATE OR REPLACE VIEW bus_service_summary_v AS
+SELECT
+  b.BusId,
+  b.LicensePlate,
+  COUNT(*)                                        AS TotalServices,
+  COUNT(DISTINCT s.ServiceTypeId)                 AS DistinctTypes,
+  TO_CHAR(MAX(s.ServiceDate),'YYYY-MM-DD')        AS LastServiceDate,
+  SUM(s.ServiceAmount)                            AS TotalCost
+FROM Service s
+JOIN Bus b
+  ON b.BusId = s.BusId
+WHERE s.ServiceStatus = 'Completed'
+GROUP BY b.BusId, b.LicensePlate;
+
+
+SELECT
+  BusId,
+  LicensePlate,
+  TotalServices,
+  DistinctTypes,
+  LastServiceDate,
+  TotalCost,
+  DENSE_RANK() OVER (ORDER BY TotalCost DESC) AS CostRank
+FROM bus_service_summary_v
+ORDER BY TotalCost DESC;
+
+TTITLE OFF

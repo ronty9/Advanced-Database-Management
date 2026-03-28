@@ -1,0 +1,74 @@
+-- drop old trigger if exists (safe)
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_ticket_before_insert';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+CREATE OR REPLACE TRIGGER trg_ticket_before_insert
+BEFORE INSERT ON Ticket
+FOR EACH ROW
+DECLARE
+  v_route_cost   Schedule.RouteCost%TYPE;
+  v_count        NUMBER;
+  v_ticket_date  DATE;
+BEGIN
+  -- Normalize TicketDate to date-only (no time). If not provided, default to today.
+  IF :NEW.TicketDate IS NULL THEN
+    v_ticket_date := TRUNC(SYSDATE);
+    :NEW.TicketDate := v_ticket_date;
+  ELSE
+    v_ticket_date := TRUNC(:NEW.TicketDate);
+    :NEW.TicketDate := v_ticket_date;  -- store normalized date
+  END IF;
+
+  -- Validate SeatNo present
+  IF :NEW.SeatNo IS NULL THEN
+    RAISE_APPLICATION_ERROR(-20004, 'SeatNo is required.');
+  END IF;
+
+  -- 1) get route cost from Schedule (NO_DATA_FOUND if schedule id invalid)
+  SELECT RouteCost
+    INTO v_route_cost
+    FROM Schedule
+   WHERE ScheduleId = :NEW.ScheduleId;
+
+  -- 2) if TicketAmount not supplied, set it to route cost
+  IF :NEW.TicketAmount IS NULL THEN
+    :NEW.TicketAmount := v_route_cost;
+  END IF;
+
+  -- 3) prevent same seat booked twice for same schedule on the same date
+  SELECT COUNT(*) INTO v_count
+    FROM Ticket
+   WHERE ScheduleId = :NEW.ScheduleId
+     AND SeatNo = :NEW.SeatNo
+     AND TRUNC(TicketDate) = v_ticket_date;   -- <-- only same date
+
+  IF v_count > 0 THEN
+    RAISE_APPLICATION_ERROR(
+      -20001,
+      'Seat ' || :NEW.SeatNo || ' is already booked for schedule ' || :NEW.ScheduleId
+      || ' on ' || TO_CHAR(v_ticket_date,'YYYY-MM-DD')
+    );
+  END IF;
+
+  DBMS_OUTPUT.PUT_LINE('trg_ticket_before_insert: prepared Ticket=' || :NEW.TicketId ||
+                       ', Schedule=' || :NEW.ScheduleId || ', Seat=' || :NEW.SeatNo ||
+                       ', Date=' || TO_CHAR(v_ticket_date,'YYYY-MM-DD'));
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    RAISE_APPLICATION_ERROR(-20002, 'Invalid ScheduleId: ' || :NEW.ScheduleId);
+  WHEN OTHERS THEN
+    RAISE_APPLICATION_ERROR(-20003, 'Ticket insert failed: ' || SUBSTR(SQLERRM,1,200));
+END;
+/
+
+-- Record That Show Error
+--INSERT INTO Ticket (TicketId, ScheduleId, TicketType, SeatNo, TicketAmount, TicketDate, CancellationStatus) 
+--VALUES ('TKTEST0001', 'SH0001', 'Adult', 'S26', NULL, TO_DATE('2025-06-03','YYYY-MM-DD'), NULL);
+
+
+-- Record That Successful Insert
+--INSERT INTO Ticket (TicketId, ScheduleId, TicketType, SeatNo, TicketAmount, TicketDate, CancellationStatus) 
+--VALUES ('TK00006003', 'SH0001', 'Adult', 'S26', NULL, SYSDATE, NULL);

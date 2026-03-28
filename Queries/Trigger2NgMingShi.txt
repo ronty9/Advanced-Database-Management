@@ -1,0 +1,193 @@
+SET LINESIZE 220
+SET PAGESIZE 200
+SET SERVEROUTPUT ON
+ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI';
+
+-- ================= Safe drops =================
+BEGIN
+  BEGIN EXECUTE IMMEDIATE 'DROP TRIGGER TRG_RESERVATION_STATUS_FLOW'; EXCEPTION WHEN OTHERS THEN NULL; END;
+  BEGIN EXECUTE IMMEDIATE 'DROP TABLE ResvStatusFlow_Audit CASCADE CONSTRAINTS'; EXCEPTION WHEN OTHERS THEN NULL; END;
+  BEGIN EXECUTE IMMEDIATE 'DROP SEQUENCE rsf_audit_seq'; EXCEPTION WHEN OTHERS THEN NULL; END;
+  BEGIN EXECUTE IMMEDIATE 'DROP VIEW ResvStatusFlow_Audit_V'; EXCEPTION WHEN OTHERS THEN NULL; END;
+END;
+/
+SHOW ERRORS
+
+-- ================= Audit table =================
+CREATE TABLE ResvStatusFlow_Audit (
+  AuditId            VARCHAR2(10) PRIMARY KEY,    -- e.g. RSF00001
+  PaymentId          VARCHAR2(10),
+  ReservationId      VARCHAR2(10),
+  OldPaymentStatus   VARCHAR2(20),
+  NewPaymentStatus   VARCHAR2(20),
+  PaymentAmount      NUMBER(10,2),
+  PaymentMethod      VARCHAR2(25),
+  DetailsUpdated     NUMBER,                      -- # of ReservationDetail rows affected
+  TicketsAffected    VARCHAR2(4000),              -- comma list of TicketId
+  ChangedBy          VARCHAR2(30),
+  ChangeTS           DATE
+);
+
+CREATE SEQUENCE rsf_audit_seq START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE;
+
+-- ================= Trigger =================
+CREATE OR REPLACE TRIGGER TRG_RESERVATION_STATUS_FLOW
+FOR UPDATE OF PaymentStatus ON Payment
+COMPOUND TRIGGER
+
+  TYPE t_row IS RECORD (
+    payment_id      Payment.PaymentId%TYPE,
+    reservation_id  Payment.ReservationId%TYPE,
+    old_status      Payment.PaymentStatus%TYPE,
+    new_status      Payment.PaymentStatus%TYPE,
+    pay_method      Payment.PaymentMethod%TYPE,
+    pay_amount      Payment.PaymentAmount%TYPE
+  );
+  TYPE t_tab IS TABLE OF t_row INDEX BY PLS_INTEGER;
+  g_rows t_tab;
+  g_idx  PLS_INTEGER := 0;
+
+  TYPE t_status_map IS TABLE OF VARCHAR2(10) INDEX BY VARCHAR2(10);
+  TYPE t_int_map    IS TABLE OF PLS_INTEGER  INDEX BY VARCHAR2(10);
+  g_target  t_status_map;
+  g_repr    t_int_map;
+
+  AFTER EACH ROW IS
+  BEGIN
+    IF NVL(:OLD.PaymentStatus,'#') <> NVL(:NEW.PaymentStatus,'#') THEN
+      g_idx := g_idx + 1;
+      g_rows(g_idx).payment_id     := :NEW.PaymentId;
+      g_rows(g_idx).reservation_id := :NEW.ReservationId;
+      g_rows(g_idx).old_status     := :OLD.PaymentStatus;
+      g_rows(g_idx).new_status     := :NEW.PaymentStatus;
+      g_rows(g_idx).pay_method     := :NEW.PaymentMethod;
+      g_rows(g_idx).pay_amount     := :NEW.PaymentAmount;
+
+      g_target(:NEW.ReservationId) :=
+        CASE WHEN :NEW.PaymentStatus = 'Success' THEN 'Paid' ELSE 'Pending' END;
+
+      g_repr(:NEW.ReservationId) := g_idx;
+    END IF;
+  END AFTER EACH ROW;
+
+  AFTER STATEMENT IS
+    k              Reservation.ReservationId%TYPE;
+    v_rows         NUMBER;
+    v_ticket_list  VARCHAR2(4000);
+    v_audit_id     VARCHAR2(10);
+    r              t_row;
+  BEGIN
+    k := g_target.FIRST;
+    WHILE k IS NOT NULL LOOP
+      UPDATE ReservationDetail
+         SET ReservationStatus = g_target(k)
+       WHERE ReservationId = k;
+      v_rows := SQL%ROWCOUNT;
+
+      SELECT NVL(LISTAGG(TicketId, ', ') WITHIN GROUP (ORDER BY TicketId), '(none)')
+      INTO   v_ticket_list
+      FROM   ReservationDetail
+      WHERE  ReservationId = k;
+
+      r := g_rows(g_repr(k));
+
+      v_audit_id := 'RSF' || LPAD(rsf_audit_seq.NEXTVAL, 5, '0');
+      INSERT INTO ResvStatusFlow_Audit (
+        AuditId, PaymentId, ReservationId,
+        OldPaymentStatus, NewPaymentStatus,
+        PaymentAmount, PaymentMethod,
+        DetailsUpdated, TicketsAffected,
+        ChangedBy, ChangeTS
+      ) VALUES (
+        v_audit_id, r.payment_id, k,
+        r.old_status, r.new_status,
+        r.pay_amount, r.pay_method,
+        v_rows, v_ticket_list,
+        USER, SYSDATE
+      );
+
+      DBMS_OUTPUT.PUT_LINE(
+        'ALERT: Reservation '||k||' details -> '||g_target(k)||
+        '  | Payment '||r.payment_id||' '||
+        TO_CHAR(r.pay_amount,'FM999G999G990D00')||' via '||NVL(r.pay_method,'(unknown)')||
+        ' ('||NVL(r.old_status,'NULL')||' -> '||NVL(r.new_status,'NULL')||')'||
+        '  | Rows='||v_rows||
+        '  | Tickets: '||v_ticket_list
+      );
+
+      k := g_target.NEXT(k);
+    END LOOP;
+  EXCEPTION
+    WHEN OTHERS THEN
+      DBMS_OUTPUT.PUT_LINE('ERROR in TRG_RESERVATION_STATUS_FLOW: '||SQLERRM);
+      NULL;
+  END AFTER STATEMENT;
+
+END;
+/
+SHOW ERRORS TRIGGER TRG_RESERVATION_STATUS_FLOW;
+
+-- ================= Pretty view & report =================
+CREATE OR REPLACE VIEW ResvStatusFlow_Audit_V AS
+SELECT
+  AuditId,
+  PaymentId,
+  ReservationId,
+  OldPaymentStatus AS OldPayStat,
+  NewPaymentStatus AS NewPayStat,
+  TO_CHAR(PaymentAmount,'FM999G999G990D00') AS PayAmt,
+  PaymentMethod    AS PayMethod,
+  DetailsUpdated   AS RowsChanged,
+  TicketsAffected  AS Tickets,
+  ChangedBy,
+  TO_CHAR(ChangeTS,'YYYY-MM-DD HH24:MI') AS ChangeAt
+FROM ResvStatusFlow_Audit;
+/
+
+CLEAR COLUMNS BREAKS
+COLUMN AuditId       HEADING 'AUDIT#'      FORMAT A9
+COLUMN PaymentId     HEADING 'PAYID'       FORMAT A8
+COLUMN ReservationId HEADING 'RESVID'      FORMAT A10
+COLUMN OldPayStat    HEADING 'OLDSTATUS'   FORMAT A10
+COLUMN NewPayStat    HEADING 'NEWSTATUS'   FORMAT A10
+COLUMN PayAmt        HEADING 'AMOUNT'      FORMAT A12
+COLUMN PayMethod     HEADING 'METHOD'      FORMAT A12
+COLUMN RowsChanged   HEADING 'ROWS'        FORMAT 9999
+COLUMN Tickets       HEADING 'TICKETS'     FORMAT A40
+COLUMN ChangedBy     HEADING 'CHANGEBY'    FORMAT A12
+COLUMN ChangeAt      HEADING 'CHANGEAT'    FORMAT A16
+
+-- ================= Test with dataset-style IDs =================
+-- We use ReservationId RV00002000 (exists in your data) and a new PaymentId PY2000.
+-- 1) Ensure a clean starting point for the demo payment
+BEGIN
+  DELETE FROM Payment WHERE PaymentId = 'PY2000';
+  COMMIT;
+END;
+/
+
+-- 2) Insert a PENDING payment matching the dataset's style (date/time/method)
+INSERT INTO Payment
+  (PaymentId, PaymentAmount, PaymentDate, PaymentTime, PaymentMethod, PaymentStatus, ReservationId)
+VALUES
+  ('PY2000', 150.00, DATE '2025-06-30', '16:37', 'QR Payment', 'Pending', 'RV00002000');
+COMMIT;
+
+-- 3) Flip to Success -> ReservationDetail should become 'Paid'
+UPDATE Payment SET PaymentStatus = 'Success'
+WHERE PaymentId = 'PY2000';
+COMMIT;
+
+-- 4) Flip away from Success -> ReservationDetail should become 'Pending'
+UPDATE Payment SET PaymentStatus = 'Declined'
+WHERE PaymentId = 'PY2000';
+COMMIT;
+
+-- 5) Show the audit log and the affected detail rows
+SELECT * FROM ResvStatusFlow_Audit_V
+ORDER BY ChangeAt, AuditId;
+
+SELECT ReservationId, TicketId, ReservationStatus
+FROM   ReservationDetail
+WHERE  ReservationId = 'RV00002000'
+ORDER  BY TicketId;

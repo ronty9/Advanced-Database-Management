@@ -1,0 +1,157 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 200
+/
+
+CREATE OR REPLACE FUNCTION fn_is_valid_driverid(p_id IN VARCHAR2) RETURN BOOLEAN IS
+BEGIN
+  RETURN REGEXP_LIKE(UPPER(TRIM(NVL(p_id,''))), '^DV\d{4}$');
+EXCEPTION WHEN OTHERS THEN
+  RETURN FALSE;
+END fn_is_valid_driverid;
+/
+
+CREATE OR REPLACE FUNCTION fn_is_valid_contact(p_contact IN VARCHAR2) RETURN BOOLEAN IS
+BEGIN
+  -- allow digits, space, parentheses, plus and hyphen
+  RETURN REGEXP_LIKE(NVL(p_contact,''), '^[0-9() +\-]+$');
+EXCEPTION WHEN OTHERS THEN
+  RETURN FALSE;
+END fn_is_valid_contact;
+/
+
+CREATE OR REPLACE FUNCTION fn_is_valid_ic(p_ic IN VARCHAR2) RETURN BOOLEAN IS
+BEGIN
+  RETURN REGEXP_LIKE(NVL(p_ic,''), '^\d{6}-\d{2}-\d{4}$');
+EXCEPTION WHEN OTHERS THEN
+  RETURN FALSE;
+END fn_is_valid_ic;
+/
+
+CREATE OR REPLACE FUNCTION fn_is_valid_companyid(p_cmp IN VARCHAR2) RETURN BOOLEAN IS
+BEGIN
+  RETURN REGEXP_LIKE(UPPER(TRIM(NVL(p_cmp,''))), '^CP\d{4}$');
+EXCEPTION WHEN OTHERS THEN
+  RETURN FALSE;
+END fn_is_valid_companyid;
+/
+
+-- =====================================================
+-- Modified procedure prc_insert_driver using the functions
+-- =====================================================
+
+CREATE OR REPLACE PROCEDURE prc_insert_driver (
+    p_driverid       IN Driver.DriverId%TYPE,
+    p_drivername     IN Driver.DriverName%TYPE,
+    p_drivercontact  IN Driver.DriverContact%TYPE,
+    p_driveric       IN Driver.DriverIc%TYPE,
+    p_driverlicno    IN Driver.DriverLicenseNo%TYPE,
+    p_driverage      IN Driver.DriverAge%TYPE,
+    p_companyid      IN Driver.CompanyID%TYPE
+) IS
+    -- use a %ROWTYPE variable to hold the driver row
+    v_driver Driver%ROWTYPE;
+    v_exists NUMBER;
+    stars CONSTANT VARCHAR2(120) := RPAD('*',72,'*');
+BEGIN
+    -- copy/normalize input into the row
+    v_driver.DriverId        := UPPER(TRIM(NVL(p_driverid,'')));
+    v_driver.DriverName      := TRIM(NVL(p_drivername,''));
+    v_driver.DriverContact   := TRIM(NVL(p_drivercontact,''));
+    v_driver.DriverIc        := TRIM(NVL(p_driveric,''));
+    v_driver.DriverLicenseNo := TRIM(NVL(p_driverlicno,''));
+    v_driver.DriverAge       := p_driverage;
+    v_driver.CompanyID       := UPPER(TRIM(NVL(p_companyid,'')));
+
+    -- validations using helper functions
+    IF v_driver.DriverId IS NULL OR v_driver.DriverId = '' THEN
+        RAISE_APPLICATION_ERROR(-20080, 'DriverId is required.');
+    END IF;
+    IF NOT fn_is_valid_driverid(v_driver.DriverId) THEN
+        RAISE_APPLICATION_ERROR(-20081, 'Invalid DriverId format. Expected "DV" followed by 4 digits.');
+    END IF;
+
+    IF v_driver.DriverName IS NULL OR v_driver.DriverName = '' THEN
+        RAISE_APPLICATION_ERROR(-20082, 'DriverName is required.');
+    END IF;
+
+    IF v_driver.DriverContact IS NULL OR v_driver.DriverContact = '' THEN
+        RAISE_APPLICATION_ERROR(-20084, 'DriverContact is required.');
+    END IF;
+    IF NOT fn_is_valid_contact(v_driver.DriverContact) THEN
+        RAISE_APPLICATION_ERROR(-20085, 'DriverContact contains invalid characters. Allowed: digits, space, +, -, ( )');
+    END IF;
+
+    IF v_driver.DriverIc IS NULL OR v_driver.DriverIc = '' THEN
+        RAISE_APPLICATION_ERROR(-20086, 'DriverIc is required.');
+    END IF;
+    IF NOT fn_is_valid_ic(v_driver.DriverIc) THEN
+        RAISE_APPLICATION_ERROR(-20087, 'DriverIc expected format ######-##-####.');
+    END IF;
+
+    IF v_driver.DriverLicenseNo IS NULL OR v_driver.DriverLicenseNo = '' THEN
+        RAISE_APPLICATION_ERROR(-20088, 'DriverLicenseNo is required.');
+    END IF;
+
+    IF v_driver.DriverAge IS NULL THEN
+        RAISE_APPLICATION_ERROR(-20090, 'DriverAge is required.');
+    END IF;
+    IF v_driver.DriverAge < 18 OR v_driver.DriverAge > 80 THEN
+        RAISE_APPLICATION_ERROR(-20091, 'DriverAge out of allowed range (18 - 80).');
+    END IF;
+
+    IF v_driver.CompanyID IS NULL OR v_driver.CompanyID = '' THEN
+        RAISE_APPLICATION_ERROR(-20092, 'CompanyID is required.');
+    END IF;
+    IF NOT fn_is_valid_companyid(v_driver.CompanyID) THEN
+        RAISE_APPLICATION_ERROR(-20093, 'Invalid CompanyID format. Expected "CP" followed by 4 digits.');
+    END IF;
+
+    -- uniqueness check for DriverId
+    SELECT COUNT(*) INTO v_exists FROM Driver WHERE DriverId = v_driver.DriverId;
+    IF v_exists > 0 THEN
+        RAISE_APPLICATION_ERROR(-20094, 'DriverId already exists: ' || v_driver.DriverId);
+    END IF;
+
+    -- insert using the %ROWTYPE fields (explicit column list for clarity)
+    INSERT INTO Driver (
+      DriverId, DriverName, DriverContact, DriverIc, DriverLicenseNo, DriverAge, CompanyID
+    ) VALUES (
+      v_driver.DriverId,
+      v_driver.DriverName,
+      v_driver.DriverContact,
+      v_driver.DriverIc,
+      v_driver.DriverLicenseNo,
+      v_driver.DriverAge,
+      v_driver.CompanyID
+    );
+
+    COMMIT;
+
+    -- success output (only driver attributes)
+    DBMS_OUTPUT.PUT_LINE(stars);
+    DBMS_OUTPUT.PUT_LINE('Add New Driver Record');
+    DBMS_OUTPUT.PUT_LINE(stars);
+    DBMS_OUTPUT.PUT_LINE('Successfully inserted driver record:');
+    DBMS_OUTPUT.PUT_LINE('> Driver ID        : ' || v_driver.DriverId);
+    DBMS_OUTPUT.PUT_LINE('> Driver Name      : ' || v_driver.DriverName);
+    DBMS_OUTPUT.PUT_LINE('> Driver Contact   : ' || v_driver.DriverContact);
+    DBMS_OUTPUT.PUT_LINE('> Driver IC        : ' || v_driver.DriverIc);
+    DBMS_OUTPUT.PUT_LINE('> Driver License # : ' || v_driver.DriverLicenseNo);
+    DBMS_OUTPUT.PUT_LINE('> Driver Age       : ' || TO_CHAR(v_driver.DriverAge));
+    DBMS_OUTPUT.PUT_LINE('> Company ID       : ' || v_driver.CompanyID);
+    DBMS_OUTPUT.PUT_LINE(stars);
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        IF SQLCODE = -2291 THEN
+            DBMS_OUTPUT.PUT_LINE('Insert failed: foreign key parent not found (CompanyId missing). DB error: ' || SQLERRM);
+        ELSE
+            DBMS_OUTPUT.PUT_LINE('Insert failed: ' || SQLERRM);
+        END IF;
+        RAISE;
+END prc_insert_driver;
+/
+
+EXEC prc_insert_driver('DV0031','Zainal Abidin','012-345-6789','900101-01-1234','LIC1234Z',35,'CP0002');
+

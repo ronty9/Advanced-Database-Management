@@ -1,0 +1,195 @@
+SET LINESIZE 200
+SET PAGESIZE 200
+SET SERVEROUTPUT ON
+
+
+ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI';
+
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_serviceType_insert';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_serviceType_update';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_serviceType_delete';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TABLE ServiceType_Audit CASCADE CONSTRAINTS';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP SEQUENCE service_audit_seq';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+
+-- Create a compact audit table
+
+CREATE TABLE ServiceType_Audit (
+  AuditID            VARCHAR2(10) PRIMARY KEY,   -- e.g. AUD00001
+  ServiceTypeId      VARCHAR2(10),
+  Old_ServiceType    VARCHAR2(40),
+  New_ServiceType    VARCHAR2(40),
+  Old_ServiceCompany VARCHAR2(30),
+  New_ServiceCompany VARCHAR2(30),
+  Old_Desc           VARCHAR2(100),
+  New_Desc           VARCHAR2(100),
+  Old_EstTime        VARCHAR2(5),
+  New_EstTime        VARCHAR2(5),
+  Action             VARCHAR2(10),               -- 'INSERT' / 'UPDATE' / 'DELETE'
+  ChangedBy          VARCHAR2(20),
+  ChangeTS           DATE                        -- store as DATE to avoid fractional seconds
+);
+
+
+
+-- Create sequence for AuditID
+CREATE SEQUENCE service_audit_seq
+  START WITH 1
+  INCREMENT BY 1
+  NOCACHE
+  NOCYCLE;
+
+
+-- Trigger: AFTER INSERT
+CREATE OR REPLACE TRIGGER trg_audit_serviceType
+AFTER INSERT OR UPDATE OR DELETE
+ON ServiceType
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(service_audit_seq.NEXTVAL, 5, '0');
+  v_user := USER;
+
+  IF INSERTING THEN
+    INSERT INTO ServiceType_Audit (
+      AuditID, ServiceTypeId, Old_ServiceType, New_ServiceType,
+      Old_ServiceCompany, New_ServiceCompany, Old_Desc, New_Desc,
+      Old_EstTime, New_EstTime, Action, ChangedBy, ChangeTS
+    ) VALUES (
+      v_audit_id,
+      :NEW.ServiceTypeId,
+      NULL,
+      :NEW.ServiceType,
+      NULL,
+      :NEW.ServiceCompany,
+      NULL,
+      :NEW.ServiceTypeDesc,
+      NULL,
+      :NEW.EstimateTime,
+      'INSERT',
+      v_user,
+      SYSDATE
+    );
+
+  ELSIF UPDATING THEN
+    INSERT INTO ServiceType_Audit (
+      AuditID, ServiceTypeId, Old_ServiceType, New_ServiceType,
+      Old_ServiceCompany, New_ServiceCompany, Old_Desc, New_Desc,
+      Old_EstTime, New_EstTime, Action, ChangedBy, ChangeTS
+    ) VALUES (
+      v_audit_id,
+      :NEW.ServiceTypeId,
+      :OLD.ServiceType,
+      :NEW.ServiceType,
+      :OLD.ServiceCompany,
+      :NEW.ServiceCompany,
+      :OLD.ServiceTypeDesc,
+      :NEW.ServiceTypeDesc,
+      :OLD.EstimateTime,
+      :NEW.EstimateTime,
+      'UPDATE',
+      v_user,
+      SYSDATE
+    );
+
+  ELSIF DELETING THEN
+    INSERT INTO ServiceType_Audit (
+      AuditID, ServiceTypeId, Old_ServiceType, New_ServiceType,
+      Old_ServiceCompany, New_ServiceCompany, Old_Desc, New_Desc,
+      Old_EstTime, New_EstTime, Action, ChangedBy, ChangeTS
+    ) VALUES (
+      v_audit_id,
+      :OLD.ServiceTypeId,
+      :OLD.ServiceType,
+      NULL,
+      :OLD.ServiceCompany,
+      NULL,
+      :OLD.ServiceTypeDesc,
+      NULL,
+      :OLD.EstimateTime,
+      NULL,
+      'DELETE',
+      v_user,
+      SYSDATE
+    );
+  END IF;
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR in trg_audit_serviceType: ' || SQLERRM);
+    NULL;
+END;
+/
+SHOW ERRORS TRIGGER trg_audit_serviceType
+/
+
+
+-- =========================
+-- Quick example tests (uncomment to run)
+-- =========================
+INSERT INTO ServiceType (ServiceTypeId, ServiceType, ServiceCompany, ServiceTypeDesc, EstimateTime)
+VALUES ('ST0014', 'Unit Test', 'TestCo', 'Audit insert test', 0.5);
+COMMIT;
+
+
+UPDATE ServiceType
+SET ServiceTypeDesc = 'Audit update test', EstimateTime = '1'
+WHERE ServiceTypeId = 'ST0014';
+COMMIT;
+
+DELETE FROM ServiceType WHERE ServiceTypeId = 'ST0014';
+COMMIT;
+
+
+-- Simple SELECT to view audit rows
+
+COLUMN AuditID             FORMAT A8
+COLUMN ServiceTypeId       FORMAT A8
+COLUMN Old_ServiceType     FORMAT A15
+COLUMN New_ServiceType     FORMAT A15
+COLUMN Old_ServiceCompany  FORMAT A14
+COLUMN New_ServiceCompany  FORMAT A14
+COLUMN Old_Desc            FORMAT A28
+COLUMN New_Desc            FORMAT A28
+COLUMN Old_EstTime         FORMAT A5
+COLUMN New_EstTime         FORMAT A5
+COLUMN Action              FORMAT A8
+COLUMN ChangedBy           FORMAT A12
+COLUMN ChangeTS            FORMAT A16
+
+SELECT AuditID,
+       ServiceTypeId,
+       SUBSTR(Old_ServiceType,1,15)  AS Old_ServiceType,
+       SUBSTR(New_ServiceType,1,15)  AS New_ServiceType,
+       SUBSTR(Old_ServiceCompany,1,14) AS Old_ServiceCompany,
+       SUBSTR(New_ServiceCompany,1,14) AS New_ServiceCompany,
+       SUBSTR(Old_Desc,1,28)         AS Old_Desc,
+       SUBSTR(New_Desc,1,28)         AS New_Desc,
+       Old_EstTime,
+       New_EstTime,
+       Action,
+       ChangedBy,
+       TO_CHAR(ChangeTS,'YYYY-MM-DD HH24:MI') AS ChangeTS
+FROM ServiceType_Audit
+ORDER BY ChangeTS DESC, AuditID;

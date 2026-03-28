@@ -1,0 +1,193 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 200
+SET PAGESIZE 200
+
+-- Safe drop of existing trigger (if present)
+BEGIN
+  BEGIN
+    EXECUTE IMMEDIATE 'DROP TRIGGER trg_rentalcollection_late';
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+END;
+/
+COMMIT;
+
+-- Ensure RENTAL_LATE_SEQ exists
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt FROM user_sequences WHERE sequence_name = 'RENTAL_LATE_SEQ';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'CREATE SEQUENCE rental_late_seq START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE';
+    DBMS_OUTPUT.PUT_LINE('Created sequence RENTAL_LATE_SEQ.');
+  END IF;
+END;
+/
+COMMIT;
+
+-- Ensure Trigger_Error_Log table exists (idempotent)
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt
+    FROM USER_OBJECTS
+   WHERE OBJECT_TYPE = 'TABLE'
+     AND OBJECT_NAME = 'TRIGGER_ERROR_LOG';
+
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE q'[
+      CREATE TABLE Trigger_Error_Log (
+        ErrID       VARCHAR2(12) PRIMARY KEY,
+        TriggerName VARCHAR2(64),
+        ErrCode     NUMBER,
+        ErrMsg      VARCHAR2(400),
+        WhenTS      VARCHAR2(30)
+      )
+    ]';
+    DBMS_OUTPUT.PUT_LINE('Created table TRIGGER_ERROR_LOG.');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Table TRIGGER_ERROR_LOG already exists.');
+  END IF;
+END;
+/
+COMMIT;
+
+-- Ensure trg_err_seq exists (idempotent)
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt FROM user_sequences WHERE sequence_name = 'TRG_ERR_SEQ';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'CREATE SEQUENCE trg_err_seq START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE';
+    DBMS_OUTPUT.PUT_LINE('Created sequence TRG_ERR_SEQ.');
+  END IF;
+END;
+/
+COMMIT;
+
+-- Autonomous logging procedure (idempotent replace)
+CREATE OR REPLACE PROCEDURE log_trigger_error (
+  p_trgname IN VARCHAR2,
+  p_errcode IN NUMBER,
+  p_errmsg  IN VARCHAR2
+) IS
+  PRAGMA AUTONOMOUS_TRANSACTION;
+  v_errid VARCHAR2(12);
+  v_ts VARCHAR2(30) := TO_CHAR(SYSTIMESTAMP,'YYYY-MM-DD HH24:MI:SS.FF');
+BEGIN
+  v_errid := 'TE' || LPAD(trg_err_seq.NEXTVAL,8,'0');
+  INSERT INTO Trigger_Error_Log (ErrID, TriggerName, ErrCode, ErrMsg, WhenTS)
+  VALUES (v_errid, p_trgname, p_errcode, SUBSTR(p_errmsg,1,400), v_ts);
+  COMMIT;
+EXCEPTION WHEN OTHERS THEN
+  NULL; -- ensure logger never raises
+END log_trigger_error;
+/
+COMMIT;
+
+-- ========== Trigger2: trg_rentalcollection_late ==========
+CREATE OR REPLACE TRIGGER trg_rentalcollection_late
+AFTER INSERT ON RentalCollection
+FOR EACH ROW
+DECLARE
+
+  e_shop_null        EXCEPTION; -- -20090
+  e_colldate_null    EXCEPTION; -- -20091
+  e_rentalmonth_null EXCEPTION; -- -20092
+  e_colldate_future  EXCEPTION; -- -20093
+  e_trigger_failure  EXCEPTION; -- -20095 (generic)
+
+  PRAGMA EXCEPTION_INIT(e_shop_null,        -20090);
+  PRAGMA EXCEPTION_INIT(e_colldate_null,    -20091);
+  PRAGMA EXCEPTION_INIT(e_rentalmonth_null, -20092);
+  PRAGMA EXCEPTION_INIT(e_colldate_future,  -20093);
+  PRAGMA EXCEPTION_INIT(e_trigger_failure,  -20095);
+
+  --------------------------------------------------------------------------
+  v_day    NUMBER;
+  v_status VARCHAR2(10);
+  v_lateid VARCHAR2(12);
+  v_ts     VARCHAR2(30);
+  v_errmsg VARCHAR2(400);
+BEGIN
+
+  IF :NEW.ShopId IS NULL THEN
+    v_errmsg := 'Validation failed: ShopId is NULL';
+    BEGIN
+      log_trigger_error('TRG_RENTALCOLLECTION_LATE', -20090, v_errmsg);
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE e_shop_null;
+  END IF;
+
+  IF :NEW.CollectionDate IS NULL THEN
+    v_errmsg := 'Validation failed: CollectionDate is NULL';
+    BEGIN
+      log_trigger_error('TRG_RENTALCOLLECTION_LATE', -20091, v_errmsg);
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE e_colldate_null;
+  END IF;
+
+  IF :NEW.RentalMonth IS NULL OR TRIM(:NEW.RentalMonth) = '' THEN
+    v_errmsg := 'Validation failed: RentalMonth is NULL or empty';
+    BEGIN
+      log_trigger_error('TRG_RENTALCOLLECTION_LATE', -20092, v_errmsg);
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE e_rentalmonth_null;
+  END IF;
+
+  -- CollectionDate must not be in the future
+  IF TRUNC(:NEW.CollectionDate) > TRUNC(SYSDATE) THEN
+    v_errmsg := 'Validation failed: CollectionDate is in the future (' || TO_CHAR(:NEW.CollectionDate,'YYYY-MM-DD') || ')';
+    BEGIN
+      log_trigger_error('TRG_RENTALCOLLECTION_LATE', -20093, v_errmsg);
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE e_colldate_future;
+  END IF;
+
+  v_day := TO_NUMBER(TO_CHAR(:NEW.CollectionDate,'DD'));
+  v_status := CASE WHEN v_day > 7 THEN 'Late' ELSE 'On time' END;
+  v_ts := TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD HH24:MI');
+
+  IF v_status = 'Late' THEN
+    v_lateid := 'RL' || LPAD(rental_late_seq.NEXTVAL, 8, '0');
+  ELSE
+    v_lateid := NULL;
+  END IF;
+
+  INSERT INTO RentalCollection_Late (
+    LateID, ShopID, StaffID, CollectionDate, RentalMonth, PaymentStatus, ChangeTS
+  ) VALUES (
+    v_lateid,
+    :NEW.ShopId,
+    :NEW.StaffId,
+    :NEW.CollectionDate,
+    :NEW.RentalMonth,
+    v_status,
+    v_ts
+  );
+
+EXCEPTION
+  WHEN e_shop_null THEN
+    -- convert to application error so the calling DML is aborted with a readable message
+    RAISE_APPLICATION_ERROR(-20090, 'TRG_RENTALCOLLECTION_LATE: ShopId is required.');
+
+  WHEN e_colldate_null THEN
+    RAISE_APPLICATION_ERROR(-20091, 'TRG_RENTALCOLLECTION_LATE: CollectionDate is required.');
+
+  WHEN e_rentalmonth_null THEN
+    RAISE_APPLICATION_ERROR(-20092, 'TRG_RENTALCOLLECTION_LATE: RentalMonth is required.');
+
+  WHEN e_colldate_future THEN
+    RAISE_APPLICATION_ERROR(-20093, 'TRG_RENTALCOLLECTION_LATE: CollectionDate cannot be in the future.');
+
+  WHEN OTHERS THEN
+    -- Log unexpected failure and raise a controlled application error
+    BEGIN
+      log_trigger_error('TRG_RENTALCOLLECTION_LATE', SQLCODE, SUBSTR(SQLERRM,1,400));
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    RAISE_APPLICATION_ERROR(-20095, 'TRG_RENTALCOLLECTION_LATE: unexpected trigger failure: ' || SUBSTR(SQLERRM,1,200));
+END;
+/
+
+-- insert into RentalCollection (ShopId, StaffId, CollectionDate, CollectionTime, RentalMonth) values ('SP0023', 'SF0012', '2025-07-20', '12:30', 'July');

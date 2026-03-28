@@ -1,0 +1,213 @@
+SET LINESIZE 400
+SET PAGESIZE 400
+SET SERVEROUTPUT ON
+
+-- Show date/time up to minutes only (no fractional seconds)
+ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI';
+
+
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_request_insert';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_request_update';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TRIGGER trg_audit_request_delete';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TABLE Request_Audit CASCADE CONSTRAINTS';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+BEGIN
+  EXECUTE IMMEDIATE 'DROP SEQUENCE request_audit_seq';
+EXCEPTION WHEN OTHERS THEN NULL;
+END;
+/
+
+CREATE TABLE Request_Audit (
+  AuditID            VARCHAR2(10) PRIMARY KEY,  -- e.g. AUD00001
+  RequestId          VARCHAR2(6),
+  StaffId            VARCHAR2(6),
+  MemberId           VARCHAR2(6),
+  OldRequestType     VARCHAR2(25),
+  NewRequestType     VARCHAR2(25),
+  OldRequestDetail   VARCHAR2(35),
+  NewRequestDetail   VARCHAR2(35),
+  Action             VARCHAR2(10),        
+  ChangedBy          VARCHAR2(30),
+  ChangeTS           DATE                 
+);
+
+
+-- Create sequence for AuditID
+CREATE SEQUENCE request_audit_seq
+  START WITH 1
+  INCREMENT BY 1
+  NOCACHE
+  NOCYCLE;
+
+
+-- Trigger: AFTER INSERT
+CREATE OR REPLACE TRIGGER trg_audit_request_insert
+AFTER INSERT ON Request
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(request_audit_seq.NEXTVAL, 5, '0');
+  v_user := USER;
+
+  INSERT INTO Request_Audit (
+    AuditID,
+    RequestId,
+    StaffId,
+    MemberId,
+    OldRequestType,
+    NewRequestType,
+    OldRequestDetail,
+    NewRequestDetail,
+    Action,
+    ChangedBy,
+    ChangeTS
+  ) VALUES (
+    v_audit_id,
+    :NEW.RequestId,
+    :NEW.StaffId,
+    :NEW.MemberId,
+    NULL,
+    :NEW.RequestType,
+    NULL,
+    :NEW.RequestDetail,
+    'INSERT',
+    v_user,
+    SYSDATE                
+  );
+
+  DBMS_OUTPUT.PUT_LINE('AUDIT INSERT: ' || v_audit_id || ' Request ' || :NEW.RequestId);
+EXCEPTION
+  WHEN OTHERS THEN
+    -- do not abort original DML if audit fails
+    DBMS_OUTPUT.PUT_LINE('ERROR in trg_audit_request_insert: ' || SQLERRM);
+    NULL;
+END;
+/
+
+-- Trigger: AFTER UPDATE
+CREATE OR REPLACE TRIGGER trg_audit_request_update
+AFTER UPDATE ON Request
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(request_audit_seq.NEXTVAL, 5, '0');
+  v_user := USER;
+
+  INSERT INTO Request_Audit (
+    AuditID,
+    RequestId,
+    StaffId,
+    MemberId,
+    OldRequestType,
+    NewRequestType,
+    OldRequestDetail,
+    NewRequestDetail,
+    Action,
+    ChangedBy,
+    ChangeTS
+  ) VALUES (
+    v_audit_id,
+    :OLD.RequestId,
+    NVL(:NEW.StaffId, :OLD.StaffId),
+    NVL(:NEW.MemberId, :OLD.MemberId),
+    :OLD.RequestType,
+    :NEW.RequestType,
+    :OLD.RequestDetail,
+    :NEW.RequestDetail,
+    'UPDATE',
+    v_user,
+    SYSDATE
+  );
+
+  DBMS_OUTPUT.PUT_LINE('AUDIT UPDATE: ' || v_audit_id || ' Request ' || :OLD.RequestId);
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR in trg_audit_request_update: ' || SQLERRM);
+    NULL;
+END;
+/
+
+-- Trigger: AFTER DELETE
+CREATE OR REPLACE TRIGGER trg_audit_request_delete
+AFTER DELETE ON Request
+FOR EACH ROW
+DECLARE
+  v_audit_id VARCHAR2(10);
+  v_user     VARCHAR2(30);
+BEGIN
+  v_audit_id := 'AUD' || LPAD(request_audit_seq.NEXTVAL, 5, '0');
+  v_user := USER;
+
+  INSERT INTO Request_Audit (
+    AuditID,
+    RequestId,
+    StaffId,
+    MemberId,
+    OldRequestType,
+    NewRequestType,
+    OldRequestDetail,
+    NewRequestDetail,
+    Action,
+    ChangedBy,
+    ChangeTS
+  ) VALUES (
+    v_audit_id,
+    :OLD.RequestId,
+    :OLD.StaffId,
+    :OLD.MemberId,
+    :OLD.RequestType,
+    NULL,
+    :OLD.RequestDetail,
+    NULL,
+    'DELETE',
+    v_user,
+    SYSDATE
+  );
+
+  DBMS_OUTPUT.PUT_LINE('AUDIT DELETE: ' || v_audit_id || ' Request ' || :OLD.RequestId);
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('ERROR in trg_audit_request_delete: ' || SQLERRM);
+    NULL;
+END;
+/
+
+-- Example tests
+-- INSERT (INSERT trigger)
+--INSERT INTO Request (RequestId, StaffId, MemberId, RequestType, RequestDetail, RequestDate)
+--VALUES ('RQ0082', NULL, 'MB0002', 'Lighting problems', 'First Floor Zone B', SYSDATE);
+
+--INSERT INTO Request (RequestId, StaffId, MemberId, RequestType, RequestDetail, RequestDate)
+--VALUES ('RQ0083', 'SF0010', NULL , 'Toilet blockage', 'Ground Floor Zone A (male)', SYSDATE);
+
+
+-- UPDATE (UPDATE trigger)
+--UPDATE Request
+--SET RequestDetail = 'First Floor Zone A'
+--WHERE RequestId = 'RQ0082';
+
+-- DELETE (DELETE trigger)
+--DELETE FROM Request WHERE RequestId = 'RQ0082';
+
+-- Simple SELECT to view audit rows (no view)
+--SELECT * FROM Request_Audit;

@@ -1,0 +1,320 @@
+SET SERVEROUTPUT ON;
+SET LINESIZE 140;
+SET PAGESIZE 500;
+
+CREATE OR REPLACE PROCEDURE prc_avg_comp_by_type IS
+  -- Cursors
+  CURSOR c_type IS
+    SELECT DISTINCT RequestType
+    FROM Request
+    ORDER BY RequestType NULLS FIRST;
+
+  CURSOR c_maint_by_type(p_type Request.RequestType%TYPE) IS
+    SELECT m.MaintenanceId,
+           r.RequestId,
+           r.RequestDate,
+           m.MaintenanceDate,
+           m.MaintenanceCost,
+           m.MaintenanceStatus,
+           m.StaffId
+    FROM Maintenance m
+    JOIN Request   r ON r.RequestId = m.RequestId
+    WHERE r.RequestType = p_type
+      AND m.MaintenanceDate IS NOT NULL
+      AND LOWER(m.MaintenanceStatus) IN ('complete','completed','done')
+    ORDER BY m.MaintenanceDate, m.MaintenanceId;
+
+  -- Variables (all %TYPE where applicable)
+  v_reqtype      Request.RequestType%TYPE;
+
+  v_maintid      Maintenance.MaintenanceId%TYPE;
+  v_reqid        Request.RequestId%TYPE;
+  v_reqdate      Request.RequestDate%TYPE;
+  v_maintdate    Maintenance.MaintenanceDate%TYPE;
+  v_cost         Maintenance.MaintenanceCost%TYPE;
+  v_status       Maintenance.MaintenanceStatus%TYPE;
+  v_staffid      Maintenance.StaffId%TYPE;
+
+  -- helpers
+  v_staffname    VARCHAR2(120);
+  v_days         NUMBER;
+
+  -- Formatting / accumulators
+  LINE_WIDTH     CONSTANT PLS_INTEGER := 120;
+
+  type_count     NUMBER := 0;     -- count records per type
+  type_sumdays   NUMBER := 0;     -- sum days per type
+  type_sumcost   NUMBER := 0;     -- sum cost per type
+
+  overall_count   NUMBER := 0;
+  overall_sumdays NUMBER := 0;
+  overall_sumcost NUMBER := 0;
+
+  -- Footer stats (new)
+  v_overall_avg_days  NUMBER := NULL;
+  v_max_days          NUMBER := NULL;
+  v_max_maintid       Maintenance.MaintenanceId%TYPE;
+  v_max_reqid         Request.RequestId%TYPE;
+  v_max_reqtype       Request.RequestType%TYPE;
+  v_min_days          NUMBER := NULL;
+  v_min_maintid       Maintenance.MaintenanceId%TYPE;
+  v_min_reqid         Request.RequestId%TYPE;
+  v_min_reqtype       Request.RequestType%TYPE;
+
+  v_avg_cost_per_maint NUMBER := NULL;
+
+  -- local helpers for printing padded rows
+  PROCEDURE put_sep(ch IN VARCHAR2) IS
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD(ch, LINE_WIDTH, ch) || '+');
+  END;
+
+  PROCEDURE print_row(raw IN VARCHAR2) IS
+    v_row VARCHAR2(2000);
+    v_len NUMBER;
+    v_needed NUMBER;
+  BEGIN
+    v_row := raw;
+    v_len := LENGTH(v_row);
+    v_needed := (LINE_WIDTH + 2) - v_len; -- accommodate leading '|' and trailing '|'
+    IF v_needed > 0 THEN
+      v_row := v_row || RPAD(' ', v_needed);
+    ELSIF v_needed < 0 THEN
+      v_row := SUBSTR(v_row, 1, LINE_WIDTH + 2);
+    END IF;
+    DBMS_OUTPUT.PUT_LINE(v_row);
+  END;
+
+  -- left text on the same line, right_text aligned to far-right before final '|'
+  PROCEDURE print_row_right(left_in IN VARCHAR2, right_in IN VARCHAR2) IS
+    inner_len PLS_INTEGER := LINE_WIDTH - 1; 
+    l_left VARCHAR2(2000) := NVL(left_in,'');
+    l_right VARCHAR2(2000) := NVL(right_in,'');
+    pad_len PLS_INTEGER;
+    middle VARCHAR2(2000);
+  BEGIN
+    pad_len := inner_len - LENGTH(l_left) - LENGTH(l_right);
+    IF pad_len < 1 THEN
+      IF LENGTH(l_left) > inner_len - LENGTH(l_right) THEN
+        l_left := SUBSTR(l_left, 1, GREATEST(0, inner_len - LENGTH(l_right)));
+      END IF;
+      pad_len := GREATEST(1, inner_len - LENGTH(l_left) - LENGTH(l_right));
+    END IF;
+    middle := l_left || RPAD(' ', pad_len) || l_right;
+    print_row('| ' || RPAD(middle, inner_len) || '|');
+  END;
+
+BEGIN
+  -- Header (modified: Generated on same line as Scope)
+  put_sep('=');
+  -- Title on its own line (no Generated on the title line)
+  print_row('|                                      AVERAGE COMPLETION TIME BY REQUEST TYPE (days)                                    |');
+  put_sep('=');
+
+  -- Reporting period line
+  print_row('| ' || RPAD('Reporting period : 01-JAN-2025 to 31-DEC-2025', LINE_WIDTH-2, ' ') || ' |');
+
+  -- Scope and Generated on the same line, Generated right-aligned
+  print_row_right('Scope            : All request types (completed maint. only)',
+                  ' Generated: ' || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS '));
+
+  put_sep('=');
+  DBMS_OUTPUT.PUT_LINE(CHR(10));
+
+
+  OPEN c_type;
+  LOOP
+    FETCH c_type INTO v_reqtype;
+    EXIT WHEN c_type%NOTFOUND;
+
+    -- reset per-type accumulators
+    type_count := 0;
+    type_sumdays := 0;
+    type_sumcost := 0;
+
+    -- type header
+    put_sep('=');
+    print_row('| ' || RPAD('Request Type: ' || NVL(v_reqtype,'<UNSPECIFIED>'), LINE_WIDTH-2, ' ') || ' |');
+    put_sep('=');
+
+    -- column headings
+    DBMS_OUTPUT.PUT_LINE('| ' ||
+      RPAD('Maint ID',10,' ') || ' ' ||
+      RPAD('Req ID',10,' ') || ' ' ||
+      RPAD('Request Date',15,' ') || ' ' ||
+      RPAD('Maint Date',12,' ') || ' ' ||
+      RPAD('Days',6,' ') || ' ' ||
+      RPAD('Staff',39,' ') || ' ' ||
+      RPAD('Cost(RM)',20,' ') || ' |');
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', LINE_WIDTH, '-') || '+');
+
+    OPEN c_maint_by_type(v_reqtype);
+    LOOP
+      FETCH c_maint_by_type INTO v_maintid, v_reqid, v_reqdate, v_maintdate, v_cost, v_status, v_staffid;
+      EXIT WHEN c_maint_by_type%NOTFOUND;
+
+      v_staffname := 'N/A';
+      IF v_staffid IS NOT NULL THEN
+        BEGIN
+          SELECT StaffFirstName || ' ' || StaffLastName
+          INTO v_staffname
+          FROM Staff
+          WHERE StaffId = v_staffid;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          v_staffname := 'Staff(' || v_staffid || ')';
+        END;
+      END IF;
+
+      -- compute days (difference in days)
+      IF v_maintdate IS NOT NULL AND v_reqdate IS NOT NULL THEN
+        v_days := ROUND(v_maintdate - v_reqdate, 2);
+      ELSE
+        v_days := NULL;
+      END IF;
+
+      -- print the row (right-align cost)
+      DBMS_OUTPUT.PUT_LINE('| ' ||
+        RPAD(NVL(v_maintid,'-'),10,' ') || ' ' ||
+        RPAD(NVL(v_reqid,'-'),10,' ') || ' ' ||
+        RPAD(NVL(TO_CHAR(v_reqdate,'DD-MON-YYYY'),'N/A'),15,' ') || ' ' ||
+        RPAD(NVL(TO_CHAR(v_maintdate,'DD-MON-YYYY'),'N/A'),12,' ') || ' ' ||
+        RPAD(NVL(TO_CHAR(v_days),'N/A'),6,' ') || ' ' ||
+        RPAD(SUBSTR(NVL(v_staffname,'N/A'),1,34),34,' ') || ' ' ||
+        LPAD(TO_CHAR(NVL(v_cost,0),'FM999,9990.00'),12,' ') || '              |');
+
+      -- accumulate
+      type_count := type_count + 1;
+      IF v_days IS NOT NULL THEN
+        type_sumdays := type_sumdays + v_days;
+      END IF;
+      type_sumcost := type_sumcost + NVL(v_cost,0);
+
+      overall_count := overall_count + 1;
+      overall_sumcost := overall_sumcost + NVL(v_cost,0);
+      IF v_days IS NOT NULL THEN
+        overall_sumdays := overall_sumdays + v_days;
+      END IF;
+    END LOOP;
+    CLOSE c_maint_by_type;
+
+    -- if none, print a friendly message
+    IF type_count = 0 THEN
+      DBMS_OUTPUT.PUT_LINE('| ' || RPAD('   No completed maintenance records for this request type.', LINE_WIDTH-2, ' ') || ' |');
+    END IF;
+
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', LINE_WIDTH, '-') || '+');
+
+    -- per-type summary
+    IF type_count > 0 THEN
+      DBMS_OUTPUT.PUT_LINE('| ' || RPAD('Average completion days for [' || NVL(v_reqtype,'<UNSPECIFIED>') || '] = ' ||
+                           TO_CHAR(CASE WHEN type_count>0 THEN type_sumdays/type_count ELSE 0 END, 'FM9990.00') || ' days (' || type_count || ' records)', LINE_WIDTH-2, ' ') || ' |');
+      DBMS_OUTPUT.PUT_LINE('| ' || RPAD('Total maintenance cost for [' || NVL(v_reqtype,'<UNSPECIFIED>') || '] = RM ' || TO_CHAR(type_sumcost,'FM999,9990.00'), LINE_WIDTH-2, ' ') || ' |');
+    ELSE
+      DBMS_OUTPUT.PUT_LINE('| ' || RPAD('No completed records to summarize for this request type.', LINE_WIDTH-2, ' ') || ' |');
+    END IF;
+
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('=', LINE_WIDTH, '=') || '+');
+    DBMS_OUTPUT.PUT_LINE(CHR(10));
+  END LOOP;
+  CLOSE c_type;
+
+  -- Footer
+
+  -- overall average days
+  IF overall_count > 0 THEN
+    v_overall_avg_days := ROUND(overall_sumdays / overall_count, 2);
+    v_avg_cost_per_maint := ROUND(overall_sumcost / overall_count, 2);
+  ELSE
+    v_overall_avg_days := NULL;
+    v_avg_cost_per_maint := NULL;
+  END IF;
+
+  -- max days with related maintenance/request id and type
+  BEGIN
+    SELECT maint_id, req_id, req_type, days_val
+    INTO v_max_maintid, v_max_reqid, v_max_reqtype, v_max_days
+    FROM (
+      SELECT m.MaintenanceId maint_id,
+             r.RequestId      req_id,
+             r.RequestType    req_type,
+             ROUND(m.MaintenanceDate - r.RequestDate,2) days_val
+      FROM Maintenance m
+      JOIN Request r ON r.RequestId = m.RequestId
+      WHERE m.MaintenanceDate IS NOT NULL
+        AND LOWER(m.MaintenanceStatus) IN ('complete','completed','done')
+      ORDER BY days_val DESC
+    ) WHERE ROWNUM = 1;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    v_max_days := NULL;
+    v_max_maintid := NULL;
+    v_max_reqid := NULL;
+    v_max_reqtype := NULL;
+  END;
+
+  -- min days
+  BEGIN
+    SELECT maint_id, req_id, req_type, days_val
+    INTO v_min_maintid, v_min_reqid, v_min_reqtype, v_min_days
+    FROM (
+      SELECT m.MaintenanceId maint_id,
+             r.RequestId      req_id,
+             r.RequestType    req_type,
+             ROUND(m.MaintenanceDate - r.RequestDate,2) days_val
+      FROM Maintenance m
+      JOIN Request r ON r.RequestId = m.RequestId
+      WHERE m.MaintenanceDate IS NOT NULL
+        AND LOWER(m.MaintenanceStatus) IN ('complete','completed','done')
+      ORDER BY days_val ASC
+    ) WHERE ROWNUM = 1;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    v_min_days := NULL;
+    v_min_maintid := NULL;
+    v_min_reqid := NULL;
+    v_min_reqtype := NULL;
+  END;
+
+  -- Print the boxed overall summary (footer)
+  put_sep('=');
+  print_row('| ' || RPAD('OVERALL SUMMARY (Completed Maintenance)', LINE_WIDTH-2, ' ') || ' |');
+  put_sep('=');
+
+  IF v_max_days IS NOT NULL THEN
+    print_row('| ' || RPAD('Max completion days             : ' || TO_CHAR(v_max_days,'FM9990.00') ||
+                      '  (Maint: ' || NVL(v_max_maintid,'-') || ' Req: ' || NVL(v_max_reqid,'-') || ' Type: ' || NVL(v_max_reqtype,'-') || ')', LINE_WIDTH-2, ' ') || ' |');
+  ELSE
+    print_row('| ' || RPAD('Max completion days             : N/A', LINE_WIDTH-2, ' ') || ' |');
+  END IF;
+
+  IF v_min_days IS NOT NULL THEN
+    print_row('| ' || RPAD('Min completion days             : ' || TO_CHAR(v_min_days,'FM9990.00') ||
+                      '  (Maint: ' || NVL(v_min_maintid,'-') || ' Req: ' || NVL(v_min_reqid,'-') || ' Type: ' || NVL(v_min_reqtype,'-') || ')', LINE_WIDTH-2, ' ') || ' |');
+  ELSE
+    print_row('| ' || RPAD('Min completion days             : N/A', LINE_WIDTH-2, ' ') || ' |');
+  END IF;
+
+  IF v_overall_avg_days IS NOT NULL THEN
+    print_row('| ' || RPAD('Average completion days (all)   : ' || TO_CHAR(v_overall_avg_days,'FM9990.00'), LINE_WIDTH-2, ' ') || ' |');
+  ELSE
+    print_row('| ' || RPAD('Average completion days (all)   : N/A', LINE_WIDTH-2, ' ') || ' |');
+  END IF;
+
+  IF v_avg_cost_per_maint IS NOT NULL THEN
+    print_row('| ' || RPAD('Average cost per maintenance    : RM ' || TO_CHAR(v_avg_cost_per_maint,'FM999,9990.00'), LINE_WIDTH-2, ' ') || ' |');
+  ELSE
+    print_row('| ' || RPAD('Average cost per maintenance    : N/A', LINE_WIDTH-2, ' ') || ' |');
+  END IF;
+
+  -- totals & averages
+  print_row('| ' || RPAD('Total completed maint. records  : ' || TO_CHAR(overall_count), LINE_WIDTH-2, ' ') || ' |');
+  print_row('| ' || RPAD('Total maintenance cost (RM)     : ' || TO_CHAR(overall_sumcost,'FM999,9990.00'), LINE_WIDTH-2, ' ') || ' |');
+
+  put_sep('=');
+  DBMS_OUTPUT.PUT_LINE('===================================================== End Of Report ======================================================');
+
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('Error in prc_avg_comp_by_type: ' || SQLERRM);
+END;
+/
+
+EXEC prc_avg_comp_by_type;

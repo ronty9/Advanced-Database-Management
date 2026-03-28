@@ -1,0 +1,111 @@
+-- =========================================================
+-- Refund Reason Analysis (Bus Station Management System)
+-- Items: (1) Detail View  (2) Summary by Reason
+-- =========================================================
+
+-- ---------- SQL*Plus formatting ----------
+CLEAR BREAKS
+CLEAR COLUMNS
+CLEAR COMPUTE
+TTITLE OFF
+BTITLE OFF
+SET LINESIZE 160
+SET PAGESIZE 200
+
+-- ---------- Safely drop old objects (ignore errors) ----------
+BEGIN EXECUTE IMMEDIATE 'DROP VIEW V_REFUND_REASON_DETAILS';
+EXCEPTION WHEN OTHERS THEN NULL; END;
+/
+
+BEGIN EXECUTE IMMEDIATE 'DROP INDEX IDX_REFUND_REASON';
+EXCEPTION WHEN OTHERS THEN NULL; END;
+/
+BEGIN EXECUTE IMMEDIATE 'DROP INDEX IDX_REFUND_DATE';
+EXCEPTION WHEN OTHERS THEN NULL; END;
+/
+BEGIN EXECUTE IMMEDIATE 'DROP INDEX IDX_RD_REFUNDID';
+EXCEPTION WHEN OTHERS THEN NULL; END;
+/
+BEGIN EXECUTE IMMEDIATE 'DROP INDEX IDX_TICKET_SCHEDULE';
+EXCEPTION WHEN OTHERS THEN NULL; END;
+/
+
+-- ---------- Secondary indexes (speed up filters/joins) ----------
+-- (PK indexes are automatic; these are helpful extras)
+CREATE INDEX IDX_REFUND_REASON   ON Refund (UPPER(RefundReason));
+CREATE INDEX IDX_REFUND_DATE     ON Refund (RefundDate);
+CREATE INDEX IDX_RD_REFUNDID     ON ReservationDetail (RefundId);
+CREATE INDEX IDX_TICKET_SCHEDULE ON Ticket (ScheduleId);
+
+-- ---------- Column display formats ----------
+COLUMN RefundID     FORMAT A9           HEADING 'Refund ID'
+COLUMN RefundDate   FORMAT A10          HEADING 'Date'
+COLUMN Reason       FORMAT A22          HEADING 'Reason'
+COLUMN Status       FORMAT A8           HEADING 'Status'
+COLUMN TicketID     FORMAT A10          HEADING 'Ticket'
+COLUMN Route        FORMAT A12          HEADING 'Route'
+COLUMN RefundAmt    FORMAT 999,990.00   HEADING 'Refund RM'
+
+-- =========================================================
+-- ITEM 1 — DETAIL VIEW (Operational)
+-- =========================================================
+TTITLE LEFT '== Refund Reason Details ==' SKIP 2
+
+CREATE OR REPLACE VIEW V_REFUND_REASON_DETAILS AS
+SELECT
+  r.RefundId                                  AS RefundID,
+  TO_CHAR(r.RefundDate, 'DD/MM/YYYY')         AS RefundDate,
+  r.RefundReason                              AS Reason,
+  r.RefundStatus                              AS Status,
+  rd.TicketId                                 AS TicketID,
+  s.Route                                     AS Route,
+  r.RefundAmt                                 AS RefundAmt
+FROM Refund r
+JOIN ReservationDetail rd ON rd.RefundId  = r.RefundId
+JOIN Ticket            t  ON t.TicketId   = rd.TicketId
+JOIN Schedule          s  ON s.ScheduleId = t.ScheduleId;
+
+-- Show the detail rows: "Completed"/"Success" first, then "Failed", by newest date
+SELECT *
+FROM V_REFUND_REASON_DETAILS
+ORDER BY 
+  CASE UPPER(Status)
+    WHEN 'SUCCESS' THEN 1
+    WHEN 'COMPLETED' THEN 1
+    WHEN 'FAILED' THEN 2
+    ELSE 3
+  END,
+  TO_DATE(RefundDate,'DD/MM/YYYY') DESC,
+  RefundID;
+
+-- =========================================================
+-- ITEM 2 — SUMMARY BY REASON (Tactical)
+-- =========================================================
+TTITLE LEFT '== Refund Reason Summary ==' SKIP 2
+
+COLUMN TotalRefunds FORMAT 9999        HEADING 'Refunds'
+COLUMN SuccessCnt   FORMAT 9999        HEADING 'Success'
+COLUMN FailedCnt    FORMAT 9999        HEADING 'Failed'
+COLUMN SuccessRate  FORMAT 990.0       HEADING 'Succ %'
+COLUMN TotalRM      FORMAT 999,990.00  HEADING 'Total RM'
+COLUMN AvgRM        FORMAT 9,990.00    HEADING 'Avg RM'
+
+BREAK ON REPORT
+COMPUTE SUM LABEL 'Grand Total' OF TotalRefunds TotalRM ON REPORT
+
+SELECT
+  r.RefundReason                                       AS Reason,
+  COUNT(*)                                             AS TotalRefunds,
+  SUM(CASE WHEN UPPER(r.RefundStatus)='SUCCESS' THEN 1 ELSE 0 END) AS SuccessCnt,
+  SUM(CASE WHEN UPPER(r.RefundStatus)='FAILED'  THEN 1 ELSE 0 END) AS FailedCnt,
+  ROUND(
+    (SUM(CASE WHEN UPPER(r.RefundStatus)='SUCCESS' THEN 1 ELSE 0 END)
+     / NULLIF(COUNT(*),0)) * 100, 1)                   AS SuccessRate,
+  SUM(r.RefundAmt)                                     AS TotalRM,
+  ROUND(AVG(r.RefundAmt),2)                            AS AvgRM
+FROM Refund r
+GROUP BY r.RefundReason
+ORDER BY TotalRM DESC;
+TTITLE OFF
+
+-- ===================== END =====================

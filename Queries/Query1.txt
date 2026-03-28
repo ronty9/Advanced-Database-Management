@@ -1,0 +1,95 @@
+SET FEEDBACK OFF
+SET VERIFY OFF
+SET TRIMSPOOL ON
+SET TRIMOUT ON
+SET WRAP OFF
+
+SET LINESIZE 200
+SET PAGESIZE 200
+
+COLUMN run_dt NEW_VALUE run_dt
+SET HEADING OFF
+SET HEADING ON
+
+PROMPT
+PROMPT ==================================================================================================================
+PROMPT |                                      Driver schedule counts with ScheduleID                                    |
+PROMPT ==================================================================================================================
+
+BEGIN
+  EXECUTE IMMEDIATE 'DROP VIEW V_DRIVER_SCHEDULE_COUNT';
+EXCEPTION
+  WHEN OTHERS THEN
+    IF SQLCODE != -942 THEN
+      RAISE;
+    END IF;
+END;
+/
+CREATE OR REPLACE VIEW V_DRIVER_SCHEDULE_COUNT AS
+SELECT d.DriverID,
+       d.DriverName,
+       d.DriverContact,
+       d.CompanyID,
+       NVL(s.schedule_count, 0) AS schedule_count,
+       NVL(sl.schedule_list, '') AS ScheduleID
+FROM Driver d
+LEFT JOIN (
+  SELECT DriverID,
+         COUNT(DISTINCT ScheduleID) AS schedule_count
+  FROM DriverList
+  WHERE ScheduleID IS NOT NULL
+  GROUP BY DriverID
+) s ON s.DriverID = d.DriverID
+LEFT JOIN (
+  SELECT dl.DriverID,
+         RTRIM(
+           XMLCAST(
+             XMLAGG(XMLELEMENT(E, dl.ScheduleID || ',') ORDER BY dl.ScheduleID) AS CLOB
+           ), ','
+         ) AS schedule_list
+  FROM (
+    SELECT DISTINCT DriverID, ScheduleID
+    FROM DriverList
+    WHERE ScheduleID IS NOT NULL
+  ) dl
+  GROUP BY dl.DriverID
+) sl ON sl.DriverID = d.DriverID;
+/
+
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt
+  FROM USER_INDEXES
+  WHERE INDEX_NAME = 'IX_DL_DRIVER';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'CREATE INDEX ix_dl_driver ON DriverList(DriverID)';
+  END IF;
+
+  SELECT COUNT(*) INTO v_cnt
+  FROM USER_INDEXES
+  WHERE INDEX_NAME = 'IX_DL_SCHED';
+  IF v_cnt = 0 THEN
+    EXECUTE IMMEDIATE 'CREATE INDEX ix_dl_sched ON DriverList(ScheduleID)';
+  END IF;
+END;
+/
+
+COLUMN DriverID       FORMAT A10   HEADING 'Driver ID'
+COLUMN DriverName     FORMAT A30   HEADING 'Driver Name'
+COLUMN DriverContact  FORMAT A16   HEADING 'Contact'
+COLUMN CompanyID      FORMAT A10   HEADING 'Company ID'
+COLUMN schedule_count FORMAT 9999  HEADING 'Sched Count'
+COLUMN ScheduleID     FORMAT A32   HEADING 'Schedule ID'
+
+SELECT DriverID,
+       DriverName,
+       DriverContact,
+       CompanyID,
+       schedule_count,
+       DBMS_LOB.SUBSTR(ScheduleID, 4000, 1) AS ScheduleID
+FROM V_DRIVER_SCHEDULE_COUNT
+ORDER BY schedule_count DESC, DriverID;
+
+SET FEEDBACK ON
+SET VERIFY ON

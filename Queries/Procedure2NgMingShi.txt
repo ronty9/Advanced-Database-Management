@@ -1,0 +1,124 @@
+SET LINESIZE 220
+SET PAGESIZE 200
+SET SERVEROUTPUT ON;
+
+
+CREATE OR REPLACE FUNCTION FN_VALID_SERVICE_STATUS(p_status IN VARCHAR2)
+  RETURN BOOLEAN
+IS
+BEGIN
+  IF p_status IS NULL THEN
+    RETURN FALSE;
+  END IF;
+  RETURN UPPER(TRIM(p_status)) IN ('COMPLETED', 'IN PROGRESS');
+EXCEPTION
+  WHEN OTHERS THEN
+    RAISE_APPLICATION_ERROR(-20051, 'FN_VALID_SERVICE_STATUS failed: ' || SQLERRM);
+END FN_VALID_SERVICE_STATUS;
+/
+
+
+-- Procedure: insert bus service (now includes a named user-defined exception)
+
+CREATE OR REPLACE PROCEDURE prc_add_bus_service (
+  p_service_type  IN Service.ServiceTypeId%TYPE,
+  p_bus_id        IN Service.BusId%TYPE,
+  p_service_date  IN Service.ServiceDate%TYPE,   
+  p_service_time  IN Service.ServiceTime%TYPE,   
+  p_amount        IN Service.ServiceAmount%TYPE,
+  p_status        IN Service.ServiceStatus%TYPE
+)
+AS
+  e_invalid_amount EXCEPTION;
+
+  v_bus_exists    INTEGER := 0;
+  v_type_exists   INTEGER := 0;
+  v_dup_date      INTEGER := 0;
+  v_now_time_only DATE;     
+  v_in_time_only  DATE;     
+BEGIN
+  DBMS_OUTPUT.PUT_LINE(LPAD('*', 80, '*'));
+  DBMS_OUTPUT.PUT_LINE('BEGIN: Insert New Service Record');
+  DBMS_OUTPUT.PUT_LINE(LPAD('*', 80, '*'));
+
+  -- Validate Bus ID
+  SELECT COUNT(*) INTO v_bus_exists FROM Bus WHERE BusId = p_bus_id;
+  IF v_bus_exists = 0 THEN
+    RAISE_APPLICATION_ERROR(-20001, 'Invalid Bus ID ' || p_bus_id);
+  END IF;
+
+  -- Validate Service Type ID
+  SELECT COUNT(*) INTO v_type_exists FROM ServiceType WHERE ServiceTypeId = p_service_type;
+  IF v_type_exists = 0 THEN
+    RAISE_APPLICATION_ERROR(-20002, 'Invalid Service Type ID ' || p_service_type);
+  END IF;
+
+  -- Validate amount > 0 using named exception
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE e_invalid_amount;
+  END IF;
+
+  -- Validate status input using helper function
+  IF NOT FN_VALID_SERVICE_STATUS(p_status) THEN
+    RAISE_APPLICATION_ERROR(-20003, 'Status must be either ''Completed'' or ''In Progress''.');
+  END IF;
+
+  IF TRUNC(p_service_date) > TRUNC(SYSDATE) THEN
+    RAISE_APPLICATION_ERROR(-20004, 'Service date cannot be in the future.');
+  ELSIF TRUNC(p_service_date) = TRUNC(SYSDATE) THEN
+    -- compare times (convert both to DATE with same dummy day)
+    v_in_time_only  := TO_DATE(p_service_time, 'HH24:MI');
+    v_now_time_only := TO_DATE(TO_CHAR(SYSDATE, 'HH24:MI'), 'HH24:MI');
+
+    IF v_in_time_only > v_now_time_only THEN
+      RAISE_APPLICATION_ERROR(-20005, 'Service time for today cannot be later than the current time.');
+    END IF;
+  END IF;
+
+  -- Prevent same service type for same bus on the same date
+  SELECT COUNT(*) INTO v_dup_date
+  FROM Service
+  WHERE ServiceTypeId = p_service_type
+    AND BusId        = p_bus_id
+    AND TRUNC(ServiceDate) = TRUNC(p_service_date);
+
+  IF v_dup_date > 0 THEN
+    RAISE_APPLICATION_ERROR(-20006, 'This bus already has this service type scheduled on the given date.');
+  END IF;
+
+  -- Insert record
+  INSERT INTO Service (
+    ServiceTypeId, BusId, ServiceDate,
+    ServiceTime, ServiceAmount, ServiceStatus
+  )
+  VALUES (
+    p_service_type, p_bus_id, p_service_date,
+    p_service_time, p_amount, INITCAP(p_status)
+  );
+
+  COMMIT;
+
+  -- Output summary
+  DBMS_OUTPUT.PUT_LINE('Service successfully inserted:');
+  DBMS_OUTPUT.PUT_LINE('  > Bus ID         : ' || p_bus_id);
+  DBMS_OUTPUT.PUT_LINE('  > Service Type ID: ' || p_service_type);
+  DBMS_OUTPUT.PUT_LINE('  > Date           : ' || TO_CHAR(p_service_date, 'YYYY-MM-DD'));
+  DBMS_OUTPUT.PUT_LINE('  > Time           : ' || p_service_time);
+  DBMS_OUTPUT.PUT_LINE('  > Amount         : RM ' || p_amount);
+  DBMS_OUTPUT.PUT_LINE('  > Status         : ' || INITCAP(p_status));
+  DBMS_OUTPUT.PUT_LINE(LPAD('*', 80, '*'));
+
+EXCEPTION
+  WHEN e_invalid_amount THEN
+    ROLLBACK;
+    -- explicit handling of the named exception
+    RAISE_APPLICATION_ERROR(-20020, 'Invalid amount: Amount must be greater than 0.');
+  WHEN OTHERS THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE(' Error: ' || SQLERRM);
+    RAISE;
+END prc_add_bus_service;
+/
+
+-- Example exec (unchanged)
+EXEC prc_add_bus_service('ST0012','BS0019',TO_DATE('2025-08-30', 'YYYY-MM-DD'),'09:00',900,'completed');

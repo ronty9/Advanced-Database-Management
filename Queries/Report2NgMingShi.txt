@@ -1,0 +1,238 @@
+SET SERVEROUTPUT ON
+SET LINESIZE 140
+SET PAGESIZE 120
+SET DEFINE OFF
+/
+CREATE OR REPLACE PROCEDURE gen_top_refund_rpt(
+  p_from     IN DATE     DEFAULT NULL,
+  p_to       IN DATE     DEFAULT NULL,
+  p_status   IN VARCHAR2 DEFAULT NULL,
+  p_top_n    IN NUMBER   DEFAULT 4,
+  p_detail_n IN NUMBER   DEFAULT 4   -- pass 0 (or <0) to show ALL txns for each reason
+) IS
+  ----------------------------------------------------------------
+  -- unchanged logic/cursors; only printing layout adjusted/fixed
+  ----------------------------------------------------------------
+  v_width      CONSTANT PLS_INTEGER := 140;
+  v_inner_w    PLS_INTEGER := v_width - 2;
+  v_top_border VARCHAR2(400) := '+' || RPAD('-', v_inner_w, '-') || '+';
+  v_sep_border VARCHAR2(400) := '|' || RPAD('-', v_inner_w, '-') || '|';
+  v_empty_row  VARCHAR2(400) := '|' || RPAD(' ', v_inner_w, ' ') || '|';
+
+  v_title      VARCHAR2(200) := 'TOP REFUNDS REPORT';
+  v_end_title  VARCHAR2(200) := 'End of Report';
+  v_tmp_line   VARCHAR2(400);
+  v_col_line   VARCHAR2(400);
+
+  v_total_cnt  NUMBER := 0;
+  v_total_amt  NUMBER := 0;
+
+  /* Grand totals for share% */
+  CURSOR c_totals IS
+    SELECT COUNT(*) AS cnt, SUM(NVL(RefundAmt,0)) AS amt
+    FROM Refund
+    WHERE (p_from   IS NULL OR RefundDate >= p_from)
+      AND (p_to     IS NULL OR RefundDate <  p_to + 1)
+      AND ( p_status IS NULL OR UPPER(p_status) = 'ALL' OR RefundStatus = p_status );
+
+  /* Top-N reasons by total refunded amount (uses analytic DENSE_RANK) */
+  CURSOR c_top_reasons IS
+    SELECT RefundReason,
+           total_cnt,
+           total_amt
+    FROM (
+      SELECT RefundReason,
+             COUNT(*) total_cnt,
+             SUM(NVL(RefundAmt,0)) total_amt,
+             DENSE_RANK() OVER (ORDER BY SUM(NVL(RefundAmt,0)) DESC) rnk
+      FROM Refund
+      WHERE (p_from   IS NULL OR RefundDate >= p_from)
+        AND (p_to     IS NULL OR RefundDate <  p_to + 1)
+        AND ( p_status IS NULL OR UPPER(p_status) = 'ALL' OR RefundStatus = p_status )
+      GROUP BY RefundReason
+    )
+    WHERE rnk <= NVL(p_top_n,4)
+    ORDER BY total_amt DESC, RefundReason;
+
+  rec_reason c_top_reasons%ROWTYPE;
+BEGIN
+  -- compute grand totals (used to calculate share%)
+  OPEN c_totals; FETCH c_totals INTO v_total_cnt, v_total_amt; CLOSE c_totals;
+
+  ----------------------------------------------------------------
+  -- HEADER BOX (robust centering + separate lines)
+  ----------------------------------------------------------------
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  -- center title (safe: truncate if longer than inner width)
+  IF LENGTH(v_title) > v_inner_w THEN
+    v_tmp_line := '|' || SUBSTR(v_title,1,v_inner_w) || '|';
+  ELSE
+    DECLARE
+      v_left_pad PLS_INTEGER := FLOOR((v_inner_w - LENGTH(v_title)) / 2);
+      v_right_pad PLS_INTEGER := v_inner_w - v_left_pad - LENGTH(v_title);
+    BEGIN
+      v_tmp_line := '|' || RPAD(' ', v_left_pad) || v_title || RPAD(' ', v_right_pad) || '|';
+    END;
+  END IF;
+  DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  -- Print header fields each on its own boxed line (no concatenation)
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Report Date  : ' || TO_CHAR(SYSDATE,'DD-MON-YYYY'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Period       : ' ||
+        NVL(TO_CHAR(p_from,'DD-MON-YYYY'),'[min]') || ' to ' ||
+        NVL(TO_CHAR(p_to,'DD-MON-YYYY'),'[max]'), v_inner_w) || '|');
+
+  -- separate Status and Top settings into their own lines
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Status       : ' || NVL(p_status,'ALL'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Top Reasons  : ' || NVL(TO_CHAR(p_top_n),'4'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Top Txn/Reason: ' || NVL(TO_CHAR(p_detail_n),'5'), v_inner_w) || '|');
+
+  -- Grand totals split on two lines
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Grand Totals : ' || NVL(TO_CHAR(v_total_cnt),'0') || ' refunds', v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total Amount : RM ' || TO_CHAR(NVL(v_total_amt,0),'FM999,999,990.00'), v_inner_w) || '|');
+
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+  DBMS_OUTPUT.PUT_LINE(CHR(10));
+
+  ----------------------------------------------------------------
+  -- BODY: boxed sections per reason (unchanged logic for rows)
+  ----------------------------------------------------------------
+  FOR rec_reason IN c_top_reasons LOOP
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+
+    -- reason header (may be long; will wrap/truncate to inner width)
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('Reason: ' || rec_reason.RefundReason, v_inner_w) || '|');
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('Total: ' || rec_reason.total_cnt || '   Amount: RM ' ||
+                                 TO_CHAR(rec_reason.total_amt,'FM999,999,990.00'), v_inner_w) || '|');
+
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('-', v_inner_w, '-') || '|');
+
+    -- column headers
+    v_col_line := '|' ||
+                  RPAD('RefundId',10) || ' ' ||
+                  RPAD('Date',12)     || ' ' ||
+                  RPAD('Time',8)      || ' ' ||
+                  RPAD('Status',10)   || ' ' ||
+                  RPAD('Amount',12)   || ' ' ||
+                  RPAD('ReservationId',14) || ' ' ||
+                  RPAD('TicketId',10);
+    IF LENGTH(v_col_line) - 1 < v_inner_w THEN
+      v_col_line := v_col_line || RPAD(' ', v_inner_w - (LENGTH(v_col_line)-1)) || '|';
+    ELSE
+      v_col_line := SUBSTR(v_col_line, 1, v_inner_w) || '|';
+    END IF;
+    DBMS_OUTPUT.PUT_LINE(v_col_line);
+
+    DBMS_OUTPUT.PUT_LINE('|' || RPAD('-', v_inner_w, '-') || '|');
+
+    -- rows: either all or top-N (keeps previous behavior)
+    IF NVL(p_detail_n,0) <= 0 THEN
+      FOR rec IN (
+        SELECT r.RefundId, r.RefundDate, r.RefundTime, r.RefundStatus, r.RefundAmt,
+               rd.ReservationId, rd.TicketId
+        FROM Refund r
+        LEFT JOIN ReservationDetail rd ON rd.RefundId = r.RefundId
+        WHERE r.RefundReason = rec_reason.RefundReason
+          AND (p_from   IS NULL OR r.RefundDate >= p_from)
+          AND (p_to     IS NULL OR r.RefundDate <  p_to + 1)
+          AND ( p_status IS NULL OR UPPER(p_status) = 'ALL' OR r.RefundStatus = p_status )
+        ORDER BY r.RefundAmt DESC, r.RefundDate DESC, r.RefundId
+      ) LOOP
+        v_tmp_line := '|' ||
+                     RPAD(NVL(rec.RefundId,'-'),10) || ' ' ||
+                     RPAD(NVL(TO_CHAR(rec.RefundDate,'DD-MON-YYYY'),'-'),12) || ' ' ||
+                     RPAD(NVL(rec.RefundTime,'-'),8) || ' ' ||
+                     RPAD(NVL(rec.RefundStatus,'-'),10) || ' ' ||
+                     RPAD(TO_CHAR(NVL(rec.RefundAmt,0),'FM999,990.00'),12) || ' ' ||
+                     RPAD(NVL(rec.ReservationId,'-'),14) || ' ' ||
+                     RPAD(NVL(rec.TicketId,'-'),10);
+
+        IF LENGTH(v_tmp_line) - 1 < v_inner_w THEN
+          v_tmp_line := v_tmp_line || RPAD(' ', v_inner_w - (LENGTH(v_tmp_line)-1)) || '|';
+        ELSE
+          v_tmp_line := SUBSTR(v_tmp_line, 1, v_inner_w) || '|';
+        END IF;
+
+        DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+      END LOOP;
+    ELSE
+      FOR rec IN (
+        SELECT RefundId, RefundDate, RefundTime, RefundStatus, RefundAmt, ReservationId, TicketId
+        FROM (
+          SELECT r.RefundId, r.RefundDate, r.RefundTime, r.RefundStatus, r.RefundAmt,
+                 rd.ReservationId, rd.TicketId,
+                 ROW_NUMBER() OVER (ORDER BY r.RefundAmt DESC, r.RefundDate DESC, r.RefundId) rn
+          FROM Refund r
+          LEFT JOIN ReservationDetail rd ON rd.RefundId = r.RefundId
+          WHERE r.RefundReason = rec_reason.RefundReason
+            AND (p_from   IS NULL OR r.RefundDate >= p_from)
+            AND (p_to     IS NULL OR r.RefundDate <  p_to + 1)
+            AND ( p_status IS NULL OR UPPER(p_status) = 'ALL' OR r.RefundStatus = p_status )
+        )
+        WHERE rn <= p_detail_n
+        ORDER BY RefundAmt DESC, RefundDate DESC, RefundId
+      ) LOOP
+        v_tmp_line := '|' ||
+                     RPAD(NVL(rec.RefundId,'-'),10) || ' ' ||
+                     RPAD(NVL(TO_CHAR(rec.RefundDate,'DD-MON-YYYY'),'-'),12) || ' ' ||
+                     RPAD(NVL(rec.RefundTime,'-'),8) || ' ' ||
+                     RPAD(NVL(rec.RefundStatus,'-'),10) || ' ' ||
+                     RPAD(TO_CHAR(NVL(rec.RefundAmt,0),'FM999,990.00'),12) || ' ' ||
+                     RPAD(NVL(rec.ReservationId,'-'),14) || ' ' ||
+                     RPAD(NVL(rec.TicketId,'-'),10);
+
+        IF LENGTH(v_tmp_line) - 1 < v_inner_w THEN
+          v_tmp_line := v_tmp_line || RPAD(' ', v_inner_w - (LENGTH(v_tmp_line)-1)) || '|';
+        ELSE
+          v_tmp_line := SUBSTR(v_tmp_line, 1, v_inner_w) || '|';
+        END IF;
+
+        DBMS_OUTPUT.PUT_LINE(v_tmp_line);
+      END LOOP;
+    END IF;
+
+    DBMS_OUTPUT.PUT_LINE('+' || RPAD('-', v_inner_w, '-') || '+');
+    DBMS_OUTPUT.PUT_LINE(CHR(10));
+  END LOOP;
+
+  ----------------------------------------------------------------
+  -- SUMMARY BOX + footer
+  ----------------------------------------------------------------
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('SUMMARY STATISTICS', v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE(v_sep_border);
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Overall Refunds Count : ' || NVL(TO_CHAR(v_total_cnt),'0'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE('|' || RPAD('Overall Refund Amount : RM ' || TO_CHAR(NVL(v_total_amt,0),'FM999,999,990.00'), v_inner_w) || '|');
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+  -- centered end marker
+  IF LENGTH(v_end_title) > v_inner_w THEN
+    DBMS_OUTPUT.PUT_LINE('|' || SUBSTR(v_end_title,1,v_inner_w) || '|');
+  ELSE
+    DECLARE
+      v_lp PLS_INTEGER := FLOOR((v_inner_w - LENGTH(v_end_title)) / 2);
+      v_rp PLS_INTEGER := v_inner_w - v_lp - LENGTH(v_end_title);
+    BEGIN
+      DBMS_OUTPUT.PUT_LINE('|' || RPAD(' ', v_lp) || v_end_title || RPAD(' ', v_rp) || '|');
+    END;
+  END IF;
+  DBMS_OUTPUT.PUT_LINE(v_top_border);
+
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_OUTPUT.PUT_LINE('Error: ' || SQLCODE || ' - ' || SQLERRM);
+    RAISE;
+END gen_top_refund_rpt;
+/
+
+-- show only 'Success' refunds:
+EXEC gen_top_refund_rpt(DATE '2025-01-01', DATE '2025-07-31', 'Success', 4, 0);
+
+-- show ALL statuses (option A: pass NULL / omit parameter)
+EXEC gen_top_refund_rpt(DATE '2025-01-01', DATE '2025-07-31', 'Failed', 4, 0);
+
+-- show ALL statuses (option B: pass 'ALL' text)
+EXEC gen_top_refund_rpt(DATE '2025-01-01', DATE '2025-07-31', 'ALL', 4, 0);
